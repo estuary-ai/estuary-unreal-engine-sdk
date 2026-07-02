@@ -22,7 +22,9 @@
 // Audio clock: Both face and body receivers read SAME WeakAudioComp->GetPlaybackTimeSeconds()
 //             — cross-modality drift impossible by construction (sub-100 ms drift target
 //             trivially satisfied: there is no drift to measure).
-// Bone count: J=52 fixed at public surface; receiver iterates Pose.Bones.Num() defensively.
+// Bone count: J=63 (MHR63 wire) — hard ingest gate (==EstuaryMHR::kNumBones), no
+//             legacy 22/52 tolerance; plus a session rig gate on
+//             session_info.animation_capabilities.body.rig ("mhr63").
 
 #pragma once
 
@@ -58,12 +60,16 @@ class USkeletalMeshComponent;
  *     delegates at BeginPlay.
  *   - Buffers frames in TEstuaryAnimationFrameBuffer<FEstuaryBotPose>.
  *   - Each tick:
- *       1) Resolves FEstuaryLiveLinkBridge::GetBodyPublisher() (no-op if unavailable).
- *       2) Reads WeakAudioComp->GetPlaybackTimeSeconds() (shared cross-modality clock).
- *       3) Interpolates against audio time (per-bone FQuat::Slerp + per-hips FVector::Lerp).
- *       4) Applies SMPL-X→UE coord conversion via EstuaryBodyFrameTransform::ToUEQuatFromGestureSync.
- *       5) Applies bone-name remap via DT_GestureSyncBoneRemap_Identity to MetaHuman names.
- *       6) Publishes 52 FTransforms via Bridge.GetBodyPublisher()->PublishFrame.
+ *       1) Checks the session rig gate (session_info animation_capabilities.body.rig
+ *          must be "mhr63" — mismatch disables the component with ONE Error log).
+ *       2) Resolves FEstuaryLiveLinkBridge::GetBodyPublisher() (no-op if unavailable).
+ *       3) Reads WeakAudioComp->GetPlaybackTimeSeconds() (shared cross-modality clock).
+ *       4) Interpolates against audio time (per-bone FQuat::Slerp + per-root FVector::Lerp).
+ *       5) Applies MHR→UE coord conversion via EstuaryBodyFrameTransform::ToUEQuatFromMHR
+ *          (PROVISIONAL formula until the Phase 5 FK solve — see that header).
+ *       6) Publishes 63 FTransforms via Bridge.GetBodyPublisher()->PublishFrame — wire
+ *          bone names ARE the SK_GestureSyncSource skeleton names (generated MHR FBX),
+ *          so there is no name-remap layer; topology from generated EstuaryMHRRig.h.
  *
  * Subject naming: <characterId>_Body. ResolveSubjectName helper appends
  * "_Body" suffix to the bare CharacterId from the sibling UEstuaryCharacterComponent.
@@ -81,7 +87,7 @@ class USkeletalMeshComponent;
 UCLASS(ClassGroup=(Estuary),
        meta=(BlueprintSpawnableComponent,
              DisplayName="Estuary Body Animation Receiver",
-             ToolTip="Production body-animation receiver. Buffers bot_pose frames, interpolates against the audio clock, applies SMPL-X→UE conversion + DataTable bone remap, and publishes 52 FTransforms via the body Live Link bridge. Drop on AEstuaryCharacter alongside UEstuaryCharacterComponent + UEstuaryAudioPlayerComponent."))
+             ToolTip="Production body-animation receiver. Buffers bot_pose frames (MHR 63-joint GestureSync wire), interpolates against the audio clock, applies the MHR→UE conversion, and publishes 63 FTransforms (wire bone names) via the body Live Link bridge. Drop on AEstuaryCharacter alongside UEstuaryCharacterComponent + UEstuaryAudioPlayerComponent."))
 class ESTUARY_API UEstuaryBodyAnimationReceiver : public UActorComponent
 {
     GENERATED_BODY()
@@ -280,19 +286,32 @@ private:
     int32  DiagHoldTicksWindow  = 0;   // bind-pose HOLD (underrun) ticks since last [BodyDiag]
     double DiagLastLogSeconds   = 0.0; // throttle anchor for the [BodyDiag] line
 
+    /** Rig gate latch (SDK_CONTRACT §session_info.animation_capabilities.body.rig).
+     *  False until session_info has landed (SessionId non-empty) and body.rig has
+     *  been checked against "mhr63". On mismatch the component tick is disabled
+     *  permanently for the play session with ONE Error log — no silent frame
+     *  drops between mixed client/server versions (spec §8). */
+    bool bRigGateLatched = false;
+
+    /** 1 Hz throttle anchor for the bone-count Error in HandleBotPoseEvent
+     *  (non-terminator frames with Bones.Num() != EstuaryMHR::kNumBones are
+     *  dropped with a LOUD Error, not Verbose — spec §8). */
+    double LastBoneCountErrorLogSeconds = 0.0;
+
     /** True only on the first frame of a new utterance; receiver calls
      *  Pub->EnsureSubject(SubjectName, BoneNames, BoneParents) to (re)build the
      *  per-subject skeleton schema. */
     bool bSchemaEnsuredForCurrentMessage = false;
 
     /** Pre-allocated per-tick scratchpad to avoid per-tick allocation (Pitfall 6 —
-     *  Reserve(52) at BeginPlay). Reused across ramp + active-publish paths.
-     *  Index 0 = hips with translation; rest pure rotation. */
+     *  Reserve(EstuaryMHR::kNumBones=63) at construction). Reused across HOLD +
+     *  active-publish paths. Index 0 = root with translation; rest pure rotation. */
     TArray<FTransform> LastPublishedTransforms;
 
-    /** Cached schema (built once per BoneRemapAsset; passed to EnsureSubject on
-     *  first publish of each new utterance). 52-entry MetaHuman bone-name array
-     *  + 52-entry parent-index array. */
+    /** Cached schema (passed to EnsureSubject on first publish of each new
+     *  utterance). 63-entry MHR wire-name array (wire name == skeleton bone name
+     *  on the generated MHR FBX) + 63-entry parent-index array from the generated
+     *  EstuaryMHR::kBoneParents table. */
     TArray<FName> CachedBoneNames;
     TArray<int32> CachedBoneParents;
 };
