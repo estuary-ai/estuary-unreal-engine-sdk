@@ -180,13 +180,6 @@ public:
      *  Called by UEstuaryCameraComponent after background JPEG encode completes. */
     void EmitCameraImage(const FEstuaryCameraImage& Payload);
 
-    /** Emit `bind_pose` on /sdk with the pre-built JSON payload.
-     *  Optional per-character bind-pose handshake — the body receiver currently
-     *  relies on the server's identity-bind fallback and does not emit one.
-     *  Payload = TSharedRef<FJsonObject> with a single "bones" object field.
-     *  Requires "Dom/JsonObject.h" in the including .cpp (already included there). */
-    void EmitBindPose(const TSharedRef<FJsonObject>& Payload);
-
     /** Emit `user_pos` on /sdk with the floor-projected user head xy.
      *  GestureSync dyadic conditioning (paper p_y) — required for spatially-aware
      *  body motion. X/Y are in meters, agent's reference frame at session

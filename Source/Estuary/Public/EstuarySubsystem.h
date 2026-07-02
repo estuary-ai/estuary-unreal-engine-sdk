@@ -34,10 +34,6 @@ class UEstuaryCharacterComponent;
 // Full header is included in EstuarySubsystem.cpp only (Pitfall 21).
 class UEstuaryCameraComponent;
 
-// Forward-declare FJsonObject for EmitBindPose signature.
-// Full header "Dom/JsonObject.h" included in EstuarySubsystem.cpp only.
-class FJsonObject;
-
 // ---------------------------------------------------------------------------
 // Delegate declarations — one per Blueprint output pin.
 // USTRUCT(BlueprintType) payloads keep us under the 8-param cap (Pitfall 16).
@@ -288,13 +284,6 @@ public:
               meta=(DisplayName="Emit Camera Image",
                     ToolTip="Emit a JPEG camera frame to the backend. Called internally by UEstuaryCameraComponent::SendCameraFrame."))
     void EmitCameraImage(const FEstuaryCameraImage& Payload);
-
-    /** Optional per-character bind-pose handshake — emit bind_pose via the bridge.
-     *  The body receiver currently relies on the server's identity-bind fallback
-     *  and does not emit one, so this is unused by default; call it on the game
-     *  thread if a custom topology needs to register a bind pose.
-     *  Payload = {bones: {<gestureSync_bone_name>: [qx,qy,qz,qw]}}. */
-    void EmitBindPose(const TSharedRef<FJsonObject>& Payload);
 
     /** Emit user head floor xy for GestureSync dyadic conditioning (paper p_y).
      *  Call at the motion frame rate (~30 Hz) while a GestureSync session is

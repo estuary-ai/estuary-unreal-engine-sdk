@@ -25,7 +25,6 @@
 
 #include "Containers/Ticker.h"
 #include "Containers/Map.h"
-#include "Dom/JsonObject.h"
 #include "Engine/GameInstance.h"
 #include "Math/UnrealMathUtility.h"
 
@@ -970,25 +969,6 @@ void UEstuarySubsystem::EmitCameraImage(const FEstuaryCameraImage& Payload)
     }
 
     Bridge->EmitCameraImage(Payload);
-}
-
-// ============================================================================
-// EmitBindPose (per-character bind-pose handshake)
-// SDK_CONTRACT §bind_pose — REQUIRED-FOR-BODY
-// ============================================================================
-
-void UEstuarySubsystem::EmitBindPose(const TSharedRef<FJsonObject>& Payload)
-{
-    check(IsInGameThread());
-
-    if (!Bridge.IsValid() || !Bridge->IsConnected())
-    {
-        UE_LOG(LogEstuary, Warning,
-            TEXT("[Subsystem] EmitBindPose: not connected — drop (bind_pose will not reach server)"));
-        return;
-    }
-
-    Bridge->EmitBindPose(Payload);
 }
 
 // ============================================================================
