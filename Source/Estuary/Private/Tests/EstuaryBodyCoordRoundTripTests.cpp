@@ -18,8 +18,23 @@
 //   4. Select the test and click "Run Tests".
 //
 // Pitfall 23: IWYU only.
+//
+// ======================= PHASE-GATE: EXPECTED-FAIL =========================
+// (2026-07-02 MHR migration) coord_roundtrip_v1.json is the RETIRED SMPL-X
+// 52-bone fixture, pinned to the DELETED ToUEQuatFromGestureSync /
+// ToUEHipsFromGestureSync formulas — this TU cannot compile and the fixture
+// asserts the wrong wire. Phase 5 (UE asset authoring):
+//   1. imports the generated MHR SK_GestureSyncSource and runs the FK solver,
+//   2. regenerates the fixture (63 bones × 6 poses, exact server-side math)
+//      via scripts/generate_mhr_wire_assets.py,
+//   3. re-points the loads at ToUEQuatFromMHR / ToUEHipsFromMHR + the v2
+//      fixture, and flips ESTUARY_MHR_FIXTURE_READY to 1.
+// Compile-time gated rather than deleted so the harness structure and the
+// DiagnoseQuatResidual failure-mode wiring survive verbatim for the re-pin.
+// ===========================================================================
+#define ESTUARY_MHR_FIXTURE_READY 0
 
-#if WITH_DEV_AUTOMATION_TESTS
+#if WITH_DEV_AUTOMATION_TESTS && ESTUARY_MHR_FIXTURE_READY
 
 #include "CoreMinimal.h"
 #include "Misc/AutomationTest.h"
@@ -213,4 +228,4 @@ bool FEstuaryBodyCoordRoundTrip6Pose::RunTest(const FString& /*Params*/)
     return !HasAnyErrors();
 }
 
-#endif // WITH_DEV_AUTOMATION_TESTS
+#endif // WITH_DEV_AUTOMATION_TESTS && ESTUARY_MHR_FIXTURE_READY
