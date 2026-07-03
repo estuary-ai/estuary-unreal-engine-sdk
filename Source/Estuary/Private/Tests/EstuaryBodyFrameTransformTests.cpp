@@ -10,14 +10,16 @@
 //     -ExecCmds="Automation RunTests Estuary.Body.FrameTransform; Quit"
 //     -unattended -nullrhi -nosplash -nopause -log
 //
-// PROVISIONAL PIN (2026-07-02, MHR migration): these tests pin the PROVISIONAL
-// MHR component maps — quat Y-mirror (-qx, qy, -qz, qw) and hips
-// meters-passthrough (x, -y, z) — carried over from the retired SMPL-X import
-// (same Blender export axes). Phase 5 imports the generated MHR
-// SK_GestureSyncSource, re-runs the brute-force FK ground-truth solver
-// (48 signed permutations × test rotations), and RE-PINS the exact-component
-// asserts below. The re-pin MUST show up as a deliberate diff to this file —
-// that is why the asserts check exact components, not just invariants.
+// SOLVED PIN (2026-07-02, Phase 5 Task 20 re-pin): these tests pin the SOLVED
+// MHR component maps — quat "-x,-z,-y,w" and hips "x,z,y" × 100 (cm) — from
+// the 48-perm FK ground-truth solve against the imported SK_GestureSyncSource
+// (scripts/ue_solve_mhr_axis.py; quat winner err 0.0 vs runner-up 3.016,
+// hips err 0.0 vs runner-up 16.0 — ue-mcp-artifacts/mhr_axis_solve.json).
+// The Phase 4 provisional Y-mirror did NOT survive the solve: the MHR→UE
+// frame change is a pure Y↔Z swap (RH Y-up → LH Z-up). Test NAMES are kept
+// from the provisional pin for harness stability; the pinned VALUES below
+// are the solved map. Reimporting the FBX with different axis settings
+// invalidates these — re-run the solver and re-pin.
 //
 // Pitfall 23: IWYU only.
 
@@ -49,11 +51,13 @@ bool FEstuaryBodyFrameTransformIdentityQuat::RunTest(const FString& /*Params*/)
 }
 
 // ---------------------------------------------------------------------------
-// Test 2: Y-mirror conjugation — a 90° rotation about MHR +Y is unchanged
-// (the rotation axis lies along the mirror plane's normal: qy preserved,
-// qx/qz negated — both are zero here).
+// Test 2: up-axis mapping under the SOLVED Y↔Z swap — a 90° rotation about
+// MHR +Y (up) maps to a 90° rotation about UE −Z (up axis, direction sign
+// encoding the RH→LH handedness flip).
 //   q_in  = FQuat(FVector(0,1,0), HALF_PI) = (0, 0.7071, 0, 0.7071)
-//   q_out = (-0, 0.7071, -0, 0.7071)       = unchanged
+//   q_out = (-qx, -qz, -qy, qw) = (0, 0, -0.7071, 0.7071)
+//         = FQuat(FVector(0,0,-1), HALF_PI)
+// (Name kept from the provisional pin for harness stability.)
 // ---------------------------------------------------------------------------
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
@@ -65,17 +69,17 @@ bool FEstuaryBodyFrameTransformYMirrorPreservesYAxis::RunTest(const FString& /*P
 {
     const FQuat Input(FVector(0.0f, 1.0f, 0.0f), HALF_PI);
     const FQuat Result = EstuaryBodyFrameTransform::ToUEQuatFromMHR(Input);
-    const FQuat Expected(FVector(0.0f, 1.0f, 0.0f), HALF_PI);
-    TestTrue(TEXT("90° MHR +Y rotation maps to 90° +Y rotation under the Y-mirror formula"),
+    const FQuat Expected(FVector(0.0f, 0.0f, -1.0f), HALF_PI);
+    TestTrue(TEXT("90° MHR +Y (up) rotation maps to 90° UE -Z rotation under the solved Y↔Z swap"),
              FQuat::ErrorAutoNormalize(Result, Expected) < 1e-4f);
     return !HasAnyErrors();
 }
 
 // ---------------------------------------------------------------------------
-// Test 3: exact-component pin of the PROVISIONAL quat map on an asymmetric
-// input. This is the assert Phase 5's FK solve deliberately re-pins.
+// Test 3: exact-component pin of the SOLVED quat map "-x,-z,-y,w" on an
+// asymmetric input (Phase 5 Task 20 re-pin; name kept for harness stability).
 //   q_in  = (0.1, 0.2, 0.3, 0.927)
-//   q_out = (-0.1, 0.2, -0.3, 0.927)
+//   q_out = (-0.1, -0.3, -0.2, 0.927)
 // ---------------------------------------------------------------------------
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
@@ -88,17 +92,18 @@ bool FEstuaryBodyFrameTransformProvisionalComponentPin::RunTest(const FString& /
     const FQuat Input(0.1f, 0.2f, 0.3f, 0.927f);
     const FQuat Result = EstuaryBodyFrameTransform::ToUEQuatFromMHR(Input);
     TestTrue(TEXT("X component == -qx"), FMath::IsNearlyEqual((float)Result.X, -0.1f,   1e-6f));
-    TestTrue(TEXT("Y component ==  qy"), FMath::IsNearlyEqual((float)Result.Y,  0.2f,   1e-6f));
-    TestTrue(TEXT("Z component == -qz"), FMath::IsNearlyEqual((float)Result.Z, -0.3f,   1e-6f));
+    TestTrue(TEXT("Y component == -qz"), FMath::IsNearlyEqual((float)Result.Y, -0.3f,   1e-6f));
+    TestTrue(TEXT("Z component == -qy"), FMath::IsNearlyEqual((float)Result.Z, -0.2f,   1e-6f));
     TestTrue(TEXT("W component ==  qw"), FMath::IsNearlyEqual((float)Result.W,  0.927f, 1e-6f));
     return !HasAnyErrors();
 }
 
 // ---------------------------------------------------------------------------
-// Test 4: hips PROVISIONAL map — Y-mirror, meters passthrough (NO ×100; the
-// FBX axis node carries the m→cm scale — see header doc; Phase 5 re-derives).
+// Test 4: hips SOLVED map — "x,z,y" × 100: Y↔Z swap, meters → CENTIMETERS
+// (this import bakes cm into bone-local translations; solver measured the
+// ×100 directly — see header doc; name kept for harness stability).
 //   v_in  = (0.25, 1.0, -0.5) meters
-//   v_out = (0.25, -1.0, -0.5) meters
+//   v_out = (25, -50, 100) centimeters
 // ---------------------------------------------------------------------------
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
@@ -110,9 +115,9 @@ bool FEstuaryBodyFrameTransformHipsMetersYMirror::RunTest(const FString& /*Param
 {
     const FVector Input(0.25f, 1.0f, -0.5f);
     const FVector Result = EstuaryBodyFrameTransform::ToUEHipsFromMHR(Input);
-    const FVector Expected(0.25f, -1.0f, -0.5f);
-    TestTrue(TEXT("(0.25, 1, -0.5) MHR meters → (0.25, -1, -0.5) skeleton-local meters (Y-mirror, no scale)"),
-             Result.Equals(Expected, 1e-6f));
+    const FVector Expected(25.0f, -50.0f, 100.0f);
+    TestTrue(TEXT("(0.25, 1, -0.5) MHR meters → (25, -50, 100) skeleton-local cm (Y↔Z swap, ×100)"),
+             Result.Equals(Expected, 1e-4f));
     return !HasAnyErrors();
 }
 

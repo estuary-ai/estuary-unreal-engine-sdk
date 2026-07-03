@@ -12,19 +12,20 @@
 //     frames (non-identity binds), NOT identity quats.
 // UE frame: left-handed, +Z up, +X forward, centimeters.
 //
-// ============================ PROVISIONAL =================================
-// Both component maps below are PROVISIONAL until the Phase 5 FK solve
-// against the imported SK_GestureSyncSource (MHR): Phase 5 imports the
-// generated 63-bone MHR FBX, re-runs the brute-force FK ground-truth solver
-// (48 signed permutations × test rotations — the 2026-06-09 procedure that
-// produced the previous formula), re-pins EstuaryBodyFrameTransformTests,
-// and regenerates the CoordRoundTrip fixture (ESTUARY_MHR_FIXTURE_READY).
+// ============================== SOLVED ====================================
+// SOLVED 2026-07-02 by scripts/ue_solve_mhr_axis.py against the imported
+// SK_GestureSyncSource (48-perm FK ground-truth solve; quat winner err 0.0,
+// runner-up 3.016; hips winner err 0.0, runner-up 16.0; world point map
+// x,z,y @ scale 1.0 mean err 1e-05 cm; FK validation max 7.4e-05 cm over 8
+// poses; PoseableMesh engine agreement ~1e-15 cm; see
+// ue-mcp-artifacts/mhr_axis_solve.json). The provisional Phase 4 Y-mirror
+// formulas did NOT survive the solve (confirms_provisional=false) — the MHR
+// import maps to UE by a pure Y↔Z swap (RH Y-up → LH Z-up), so the quat
+// axis part is swap-negated and hips scale m→cm.
 // A uniform component map exists because a world-frame change acts on ALL
-// bone locals by the same conjugation G·L·G⁻¹. The provisional values carry
-// over the Y-mirror behavior the previous FBX exhibited under the SAME
-// Blender export axes (axis_forward='-Z', axis_up='Y' — build_mhr_fbx.py
-// mirrors the proven pipeline). Do NOT treat them as validated for the MHR
-// import; a reimport with different axis settings invalidates them.
+// bone locals by the same conjugation G·L·G⁻¹.
+// Reimporting the FBX with different axis settings invalidates this —
+// re-run the solver.
 // ==========================================================================
 
 #pragma once
@@ -38,32 +39,32 @@ namespace EstuaryBodyFrameTransform
     /** MHR wire local quat (RH, +Y up, +Z forward, xyzw) → SK_GestureSyncSource
      *  bone-local quat.
      *
-     *  PROVISIONAL until the Phase 5 FK solve against the imported
-     *  SK_GestureSyncSource (MHR) — re-run the solver, then re-pin the tests.
-     *  Formula (Y-mirror conjugation — a rotation axis is a pseudovector, so
-     *  a Y-mirror keeps qy and negates qx/qz):
-     *      q_skel = (-qx_mhr, qy_mhr, -qz_mhr, qw_mhr)                       */
+     *  SOLVED 2026-07-02 by scripts/ue_solve_mhr_axis.py (48-perm FK solve,
+     *  winner "-x,-z,-y,w" err 0.0, runner-up 3.016 — see
+     *  ue-mcp-artifacts/mhr_axis_solve.json). The MHR→UE frame change is a
+     *  pure Y↔Z swap (RH Y-up → LH Z-up); under that improper map the quat
+     *  axis part is swapped AND negated, w preserved:
+     *      q_skel = (-qx_mhr, -qz_mhr, -qy_mhr, qw_mhr)                      */
     inline FQuat ToUEQuatFromMHR(const FQuat& InMHRQuat)
     {
-        return FQuat(-InMHRQuat.X, InMHRQuat.Y, -InMHRQuat.Z, InMHRQuat.W);
+        return FQuat(-InMHRQuat.X, -InMHRQuat.Z, -InMHRQuat.Y, InMHRQuat.W);
     }
 
     /** MHR root-position delta (meters, agent frame, pelvis-centred) →
      *  SK_GestureSyncSource root-local translation delta.
      *
-     *  PROVISIONAL until the Phase 5 FK solve against the imported
-     *  SK_GestureSyncSource (MHR) — re-run the solver, then re-pin the tests.
-     *  UNITS (single documented place, resolving the old contract-vs-code
-     *  contradiction): the previous FBX import kept file units (METERS) in
-     *  bone-local translations and carried the ×100 m→cm on the FBX axis
-     *  node's scale, so the client publishes METERS — publishing cm
-     *  double-scales (measured 2026-06-09: source mesh flew ±10 m). Phase 5
-     *  re-derives the units decision with the new import and updates THIS
-     *  comment + formula. Until then, meters-passthrough Y-mirror:
-     *      (x, y, z)_skel = (x_mhr, -y_mhr, z_mhr)  — METERS, not cm.        */
+     *  SOLVED 2026-07-02 by scripts/ue_solve_mhr_axis.py (48-perm × scale
+     *  solve, winner "x,z,y" @ scale 100.0 err 0.0, runner-up 16.0 — see
+     *  ue-mcp-artifacts/mhr_axis_solve.json). UNITS (single documented
+     *  place): THIS import bakes centimeters into bone-local translations
+     *  (no axis-node scale carry), so the wire's meters delta converts to
+     *  CENTIMETERS here — the solver measured the ×100 directly against the
+     *  imported skeleton. Y↔Z swap + m→cm:
+     *      (x, y, z)_skel = (x_mhr, z_mhr, y_mhr) × 100  — CENTIMETERS.      */
     inline FVector ToUEHipsFromMHR(const FVector& InMHRHipsMeters)
     {
-        return FVector(InMHRHipsMeters.X, -InMHRHipsMeters.Y, InMHRHipsMeters.Z);
+        return FVector(InMHRHipsMeters.X * 100.0f, InMHRHipsMeters.Z * 100.0f,
+                       InMHRHipsMeters.Y * 100.0f);
     }
 
     /** Diagnostic categories. The 4 conversion failure modes plus None.
