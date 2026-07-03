@@ -25,7 +25,6 @@
 #include "EstuaryBodyAnimationReceiver.h"
 #include "EstuaryLog.h"
 #include "EstuaryBodyFrameTransform.h"
-#include "EstuaryBodyBoneRemap.h"
 #include "EstuaryMHRRig.h"
 #include "EstuaryPlayheadMath.h"
 #include "Engine/SkeletalMesh.h"
@@ -49,7 +48,6 @@
 #include "GameFramework/Actor.h"
 #include "Engine/World.h"
 #include "Engine/GameInstance.h"
-#include "Engine/DataTable.h"
 #include "Components/SkeletalMeshComponent.h"
 #include "Misc/App.h"
 #include "EngineUtils.h"  // TActorIterator for the GestureSyncSourceMesh asset force-set scan
@@ -199,11 +197,12 @@ void UEstuaryBodyAnimationReceiver::BeginPlay()
 
     bSchemaEnsuredForCurrentMessage = false;
 
-    // 2026-06-10: the bundled metahuman_common_v1.json bind-pose load was removed
-    // along with the interrupt ramp-to-bind-pose. The file shipped all-identity
-    // quats — the T-pose under the VRM identity-bind convention — AND the
-    // cache was keyed by GestureSync wire names while the ramp looked it up by
-    // post-remap skeleton names, so the lookup missed to FQuat::Identity anyway.
+    // 2026-06-10: the bundled bind-pose JSON load was removed along with the
+    // interrupt ramp-to-bind-pose. The file shipped all-identity quats — the
+    // T-pose under the VRM identity-bind convention — AND the cache was keyed
+    // by GestureSync wire names while the ramp looked it up by post-remap
+    // skeleton names, so the lookup missed to FQuat::Identity anyway. (The
+    // JSON file itself was deleted in Task 17 — it had zero remaining consumers.)
     // The server-side bind registry is unaffected.
 }
 
@@ -228,10 +227,10 @@ void UEstuaryBodyAnimationReceiver::EndPlay(const EEndPlayReason::Type EndPlayRe
 }
 
 // ---------------------------------------------------------------------------
-// Subject naming helper — "<characterId>_Body".
+// Subject naming helper — "<characterId>_Body_GestureSync".
 // Single-place enforcement of the body subject convention. Face stays bare-id
-// (so v1.0 face ABPs continue to work); body always suffixes "_Body" so face
-// and body subjects can coexist on the same actor.
+// (so v1.0 face ABPs continue to work); body always suffixes "_Body_GestureSync"
+// so face and body subjects can coexist on the same actor.
 // ---------------------------------------------------------------------------
 FName UEstuaryBodyAnimationReceiver::ResolveSubjectName() const
 {
@@ -308,7 +307,7 @@ void UEstuaryBodyAnimationReceiver::TickComponent(
     IEstuaryBodyLiveLinkPublisher* Pub = Bridge.GetBodyPublisher();
     if (!Pub) { return; }
 
-    // Resolve subject FName ("<characterId>_Body").
+    // Resolve subject FName ("<characterId>_Body_GestureSync").
     const FName SubjectName = ResolveSubjectName();
 
     // 2026-06-10: the interrupt ramp-to-bind-pose block that lived here was
@@ -677,8 +676,9 @@ void UEstuaryBodyAnimationReceiver::TickComponent(
 
     // -----------------------------------------------------------------
     // FingerPolicy override.
-    // Body bones (0..21) always Driven by GestureSync frames; fingers (22..51)
-    // follow the policy. Driven (default) plays GestureSync frames pass-through.
+    // Non-finger MHR63 bones always Driven by GestureSync frames; finger bones
+    // (the interleaved sets 23-39 ∪ 44-60 — see EstuaryMHR::IsFingerIndex) follow
+    // the policy. Driven (default) plays GestureSync frames pass-through.
     // The hold-last-pose path above already covers no-frames behavior for
     // all bones — this branch ONLY overrides fingers when GestureSync frames are
     // flowing and the operator has selected a non-Driven policy.

@@ -17,7 +17,7 @@
 //             identity-bind convention, so the old decay snapped the character to
 //             T-pose on every barge-in. The model's idle stream is the only correct
 //             source of rest motion; the client must not invent poses.
-// Subject naming: `<characterId>_Body` — face stays bare-id; body suffixes.
+// Subject naming: `<characterId>_Body_GestureSync` — face stays bare-id; body suffixes.
 //             Single-place enforcement in ResolveSubjectName().
 // Audio clock: Both face and body receivers read SAME WeakAudioComp->GetPlaybackTimeSeconds()
 //             — cross-modality drift impossible by construction (sub-100 ms drift target
@@ -45,7 +45,6 @@
 // Forward declarations (Pitfall 23 — minimize public-header include footprint).
 class UEstuaryCharacterComponent;
 class UEstuaryAudioPlayerComponent;
-class UDataTable;
 class USkeletalMeshComponent;
 
 /**
@@ -71,8 +70,8 @@ class USkeletalMeshComponent;
  *          bone names ARE the SK_GestureSyncSource skeleton names (generated MHR FBX),
  *          so there is no name-remap layer; topology from generated EstuaryMHRRig.h.
  *
- * Subject naming: <characterId>_Body. ResolveSubjectName helper appends
- * "_Body" suffix to the bare CharacterId from the sibling UEstuaryCharacterComponent.
+ * Subject naming: <characterId>_Body_GestureSync. ResolveSubjectName helper appends
+ * "_Body_GestureSync" suffix to the bare CharacterId from the sibling UEstuaryCharacterComponent.
  *
  * Interrupt behavior (replaces the earlier ramp-to-bind-pose): on
  * interrupt the buffer is cleared and the receiver HOLDS the last published pose
@@ -80,9 +79,9 @@ class USkeletalMeshComponent;
  * server's idle pump resumes the stream, then slerps from the held pose into the
  * live stream over kResumeBlendSecs (transport-seam concealment only).
  *
- * NOTE: a later revision adds the FingerPolicy override branches AND wires
- * `bAnimationEnabled` to the `UEstuaryDeveloperSettings::bEnableBodyAnimation` global.
- * This revision only handles the `Driven` (default) case.
+ * NOTE: the FingerPolicy override branches are implemented (see TickComponent).
+ * `bAnimationEnabled` is still a per-receiver UPROPERTY only (default true) — it
+ * is not yet wired to the project-wide `UEstuaryDeveloperSettings::bEnableBodyAnimation` global.
  */
 UCLASS(ClassGroup=(Estuary),
        meta=(BlueprintSpawnableComponent,
@@ -115,14 +114,6 @@ public:
     // -----------------------------------------------------------------------
     // User-configurable properties
     // -----------------------------------------------------------------------
-
-    /** SMPL-X → MetaHuman bone remap DataTable. Default = the bundled
-     *  `/Estuary/DataTables/DT_GestureSyncBoneRemap_Identity` (52-row identity). Clone
-     *  + edit for custom rigs that need per-bone roll-offset deltas (rare). */
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Estuary|BodyAnimation",
-              meta=(DisplayName="Bone Remap Asset",
-                    ToolTip="DataTable mapping SMPL-X canonical bone names to MetaHuman names. Use the bundled DT_GestureSyncBoneRemap_Identity for stock MetaHuman; clone + edit for custom rigs."))
-    UDataTable* BoneRemapAsset = nullptr;
 
     /** Finger driving policy. Default `Driven` (live GestureSync frames).
      *  BindPose / IdleBreath / Statue alternatives are wired in a later revision. */
@@ -192,9 +183,9 @@ private:
     // Helpers
     // -----------------------------------------------------------------------
 
-    /** Resolve subject name: <characterId>_Body.
-     *  Resolution: WeakCharComp->GetLiveLinkSubjectName() + "_Body" suffix; falls
-     *  back to "default_Body" if WeakCharComp is invalid. Single-place enforcement
+    /** Resolve subject name: <characterId>_Body_GestureSync.
+     *  Resolution: WeakCharComp->GetLiveLinkSubjectName() + "_Body_GestureSync" suffix; falls
+     *  back to "default_Body_GestureSync" if WeakCharComp is invalid. Single-place enforcement
      *  of the body subject naming convention. */
     FName ResolveSubjectName() const;
 
