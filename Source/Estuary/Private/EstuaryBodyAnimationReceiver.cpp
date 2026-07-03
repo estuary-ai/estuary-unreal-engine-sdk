@@ -605,22 +605,36 @@ void UEstuaryBodyAnimationReceiver::TickComponent(
         // (see EstuaryBodyFrameTransform.h).
         const FQuat OutQuat = EstuaryBodyFrameTransform::ToUEQuatFromMHR(InQuat);
 
-        // Bind-local translation from the source SK ref skeleton (the ref pose
-        // IS the MHR A-pose). Wire names match the skeleton 1:1, so this lookup
-        // hits for every bone on a healthy import; a persistent miss means the
-        // FBX import is broken (Phase 5 import audit asserts names/order).
+        // Bind-local translation + scale from the source SK ref skeleton (the ref
+        // pose IS the MHR A-pose). Wire names match the skeleton 1:1, so this
+        // lookup hits for every bone on a healthy import; a persistent miss means
+        // the FBX import is broken (Phase 5 import audit asserts names/order).
+        //
+        // SCALE (2026-07-03, found by the Task 25 PIE smoke): the Blender-built
+        // FBX carries the m→cm conversion as a ×100 SCALE on the 'root' bone,
+        // with child bind translations stored in METERS (the retired SMPL-X
+        // import hid this on its extra armature node, which was never a
+        // published subject bone; the MHR import strips that node, so 'root'
+        // itself is the scale carrier). Publishing FTransforms with the default
+        // scale of 1 clobbered root's ×100 in the LiveLink pose and collapsed
+        // every child onto the root (all sockets within ~1 cm). Publish each
+        // bone's REF-POSE scale so the skeleton's own unit convention survives
+        // LiveLink regardless of import style.
         FVector BindLocalT = FVector::ZeroVector;
+        FVector BindLocalScale = FVector::OneVector;
         if (RefSkel)
         {
             const int32 ChildIdx = RefSkel->FindBoneIndex(WireBoneName);
             if (ChildIdx != INDEX_NONE)
             {
                 BindLocalT = RefSkel->GetRefBonePose()[ChildIdx].GetTranslation();
+                BindLocalScale = RefSkel->GetRefBonePose()[ChildIdx].GetScale3D();
             }
         }
 
         FTransform Xform;
         Xform.SetRotation(OutQuat);
+        Xform.SetScale3D(BindLocalScale);
 
         if (i == 0)
         {

@@ -56,10 +56,15 @@ namespace EstuaryBodyFrameTransform
      *  SOLVED 2026-07-02 by scripts/ue_solve_mhr_axis.py (48-perm × scale
      *  solve, winner "x,z,y" @ scale 100.0 err 0.0, runner-up 16.0 — see
      *  ue-mcp-artifacts/mhr_axis_solve.json). UNITS (single documented
-     *  place): THIS import bakes centimeters into bone-local translations
-     *  (no axis-node scale carry), so the wire's meters delta converts to
-     *  CENTIMETERS here — the solver measured the ×100 directly against the
-     *  imported skeleton. Y↔Z swap + m→cm:
+     *  place, corrected 2026-07-03 by the Task 25 smoke): the import carries
+     *  the m→cm conversion as a ×100 SCALE on the 'root' bone (child bind
+     *  translations are METERS in bone-local space; component space is cm).
+     *  Root's own translation lives in its PARENT (component) space — i.e.
+     *  centimeters — so the wire's meters delta converts to CENTIMETERS here;
+     *  the solver measured the ×100 directly against component space. The
+     *  receiver preserves each bone's ref-pose scale when publishing
+     *  (EstuaryBodyAnimationReceiver.cpp) so root's ×100 survives LiveLink.
+     *  Y↔Z swap + m→cm:
      *      (x, y, z)_skel = (x_mhr, z_mhr, y_mhr) × 100  — CENTIMETERS.      */
     inline FVector ToUEHipsFromMHR(const FVector& InMHRHipsMeters)
     {
