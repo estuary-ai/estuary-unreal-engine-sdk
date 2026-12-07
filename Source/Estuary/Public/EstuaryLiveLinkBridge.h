@@ -138,15 +138,15 @@ public:
      * push it once per (subject, BoneNames) pair. Idempotent — safe to call every tick.
      *
      * @param SubjectName  e.g. "<characterId>_Body" (resolved by the receiver).
-     * @param BoneNames    52 FNames in MetaHuman skeleton order (post-remap).
-     * @param BoneParents  52 int32 parent indices (-1 == root); count must match BoneNames.
+     * @param BoneNames    One FName per wire joint (126 on the mhr126 wire; wire order).
+     * @param BoneParents  Parent index per joint (-1 == root); count must match BoneNames.
      */
     virtual void EnsureSubject(const FName& SubjectName,
                                const TArray<FName>& BoneNames,
                                const TArray<int32>& BoneParents) = 0;
 
     /**
-     * Push one frame's 52 transforms (index 0 = hips with translation; rest pure rotation).
+     * Push one frame's transforms, one per joint (index 0 = root with translation).
      *
      * @param SubjectName  Subject FName matching a prior EnsureSubject call.
      * @param Transforms   Paired by index with the BoneNames passed to EnsureSubject.

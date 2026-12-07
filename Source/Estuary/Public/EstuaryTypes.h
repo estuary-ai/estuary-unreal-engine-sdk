@@ -145,21 +145,49 @@ struct ESTUARY_API FEstuaryAnimationModalityCapability
                       ToolTip = "Runtime AND-gate result. If true, the server WILL emit this modality's animation frames for the session."))
     bool bActive = false;
 
-    /** Active provider name for this modality (e.g. "a2f" for face, "sarah" for body). Empty when inactive. */
+    /** Active provider name for this modality (e.g. "a2f" for face, "gesturesync" for body — pre-rebrand servers may still report the legacy "sarah"). Empty when inactive. */
     UPROPERTY(BlueprintReadOnly, Category = "Estuary|Session",
               meta = (DisplayName = "Provider",
-                      ToolTip = "Active provider name for this modality (e.g. a2f / sarah). Empty when inactive."))
+                      ToolTip = "Active provider name for this modality (e.g. a2f / gesturesync). Empty when inactive."))
     FString Provider;
 
-    /** Wire rig identifier for this modality. Body reports "mhr63" (MHR 63-joint
-     *  GestureSync wire). Empty when the server predates the rig field or the
-     *  modality doesn't carry one (face). The body receiver hard-checks
-     *  Body.Rig — a mismatch disables the receiver with a loud Error log
-     *  (no silent frame drops between mixed client/server versions). */
+    /** Wire rig identifier for this modality. Body reports "mhr126" (MHR 126-joint
+     *  GestureSync wire, contract 1.64; "mhr63" is retired). Empty when the server
+     *  predates the rig field or the modality doesn't carry one (face). The body
+     *  receiver hard-checks Body.Rig against EstuaryMHR::kRigId — a mismatch
+     *  disables the receiver with a loud Error log (no silent frame drops between
+     *  mixed client/server versions). */
     UPROPERTY(BlueprintReadOnly, Category = "Estuary|Session",
               meta = (DisplayName = "Rig",
-                      ToolTip = "Wire rig identifier (body: \"mhr63\"). Empty on older servers or for modalities without a rig."))
+                      ToolTip = "Wire rig identifier (body: \"mhr126\"). Empty on older servers or for modalities without a rig."))
     FString Rig;
+
+    /** Opaque id of the exact rig descriptor (body only, e.g.
+     *  "mhr126-5294e0fc62af3f1a"). The body receiver compares it with
+     *  EstuaryMHR::kRigVersion (the generated header this plugin was built
+     *  with) and logs ONE Warning on mismatch. Empty for face / older servers. */
+    UPROPERTY(BlueprintReadOnly, Category = "Estuary|Session",
+              meta = (DisplayName = "Rig Version",
+                      ToolTip = "Opaque rig descriptor id (body only, e.g. mhr126-5294e0fc62af3f1a). Empty for face or older servers."))
+    FString RigVersion;
+
+    /** Descriptor joint names in wire order (body only; from
+     *  animation_capabilities.body.descriptor.joint_names, 126 entries on mhr126).
+     *  bot_pose frames carry no names — FEstuaryBotPose::Quats[i] is the joint
+     *  named JointNames[i]. Empty for face / when the descriptor is absent. */
+    UPROPERTY(BlueprintReadOnly, Category = "Estuary|Session",
+              meta = (DisplayName = "Joint Names",
+                      ToolTip = "Body rig joint names in wire order (bot_pose Quats[i] is JointNames[i]). Empty for face."))
+    TArray<FString> JointNames;
+
+    /** Descriptor kinematic parents in wire order (body only; -1 for the root).
+     *  Wire quats are LOCAL to these parents. Empty for face / when absent.
+     *  (The descriptor's rest translations / rest quats are not stored — the
+     *  receiver takes rest data from the SK_GestureSyncSource ref skeleton.) */
+    UPROPERTY(BlueprintReadOnly, Category = "Estuary|Session",
+              meta = (DisplayName = "Joint Parents",
+                      ToolTip = "Body rig parent wire index per joint (-1 = root). Wire quats are local to these parents. Empty for face."))
+    TArray<int32> JointParents;
 };
 
 // ---------------------------------------------------------------------------
@@ -184,7 +212,9 @@ struct ESTUARY_API FEstuaryAnimationCapabilities
               meta = (DisplayName = "Face"))
     FEstuaryAnimationModalityCapability Face;
 
-    /** Body (MHR 63-joint GestureSync) modality gate. Body.Rig carries the wire rig id ("mhr63"). */
+    /** Body (MHR 126-joint GestureSync) modality gate. Body.Rig carries the wire rig id
+     *  ("mhr126"), Body.RigVersion the descriptor id, Body.JointNames/JointParents the
+     *  descriptor topology. */
     UPROPERTY(BlueprintReadOnly, Category = "Estuary|Session",
               meta = (DisplayName = "Body"))
     FEstuaryAnimationModalityCapability Body;
@@ -927,17 +957,18 @@ struct ESTUARY_API FEstuaryBotAnimation
 };
 
 // ---------------------------------------------------------------------------
-// FEstuaryBotPoseBone / FEstuaryBotPose — Server -> Client `bot_pose` event payload.
-// Wire contract: SDK_CONTRACT.md §body_animation_stream (MHR63 GestureSync).
+// FEstuaryBotPose — Server -> Client `bot_pose` event payload.
+// Wire contract: SDK_CONTRACT.md §body_animation_stream (MHR-126 GestureSync, 1.64).
 //
-// Bone count is exactly 63 — the MHR (Momentum Human Rig) wire subset in the
-// canonical wire order (authority: SARAH models/rig.py via the generated
-// EstuaryMHRRig.h): 0 root; 1-7 left leg; 8-14 right leg; 15-18 c_spine0..3;
-// 19-22 r_clavicle..r_wrist; 23-39 right fingers; 40-43 l_clavicle..l_wrist;
-// 44-60 left fingers; 61 c_neck; 62 c_head. Quats are LOCAL joint rotations in
-// the MHR canonical frame (RH, +Y up, +Z forward), xyzw, w >= 0 per frame with
-// per-bone cross-chunk sign-linking server-side. Identity != rest: at rest the
-// locals equal MHR's A-pose rest local frames, NOT identity quats.
+// Joint count is exactly 126 (EstuaryMHR::kNumBones) — every joint of the MHR
+// (Momentum Human Rig) skeleton except body_world, wire index = MHR skeleton
+// index - 1 (authority: SARAH models/rig.py via the generated EstuaryMHRRig.h;
+// names/parents also arrive once per session in
+// session_info.animation_capabilities.body.descriptor). Quats are LOCAL joint
+// rotations relative to the MHR-126 parent, in the MHR canonical frame (RH, +Y
+// up, +Z forward), xyzw; sign-linked server-side, so w < 0 is legal. Identity !=
+// rest: at rest the locals equal MHR's A-pose rest local frames. NOTE *_wrist is
+// the child of *_wrist_twist (child of *_lowarm) on mhr126.
 //
 // Wire shape:
 //   {
@@ -945,48 +976,17 @@ struct ESTUARY_API FEstuaryBotAnimation
 //     sequence: number,                    // 0-based; -1 on terminator
 //     time_code_sec: number,               // seconds from utterance start
 //     fps: number,                         // always 30
-//     bones: Array<{name: string, quat: [x,y,z,w]}>,    // 63 MHR wire bones, LOCAL quats
+//     quats: number[],                     // FLAT 504 = 126 x [x,y,z,w]; joint j = quats[4j..4j+3]
 //     hips_world: [x,y,z],                 // root-position delta, meters, agent frame
 //     emit_epoch_ms: number,
-//     is_final: boolean                    // true only on terminator (sequence==-1, bones==[])
+//     is_final: boolean                    // true only on terminator (sequence==-1, quats==[])
 //   }
+// The retired mhr63 per-frame `bones: [{name, quat}]` array is GONE (frames carry
+// no names; joint j is EstuaryMHR::kBoneNames[j]).
 //
-// TERMINATOR FRAME: sequence == -1, bones == [], is_final == true.
+// TERMINATOR FRAME: sequence == -1, quats == [], is_final == true.
 // The subsystem filters it before dispatch — body-animation receiver never sees it.
 // ---------------------------------------------------------------------------
-
-/** Single bone entry within a bot_pose frame.
- *  Maps to one element of SDK_CONTRACT.md `bot_pose.bones[]`:
- *    bones[i].name -> Name      (MHR wire bone name; one of the 63 names)
- *    bones[i].quat -> Quat      (FVector4 carrying [x, y, z, w] float32 quaternion)
- *
- *  Identity quaternion default (0,0,0,1) so an absent / malformed entry parses
- *  to a benign value rather than crashing the renderer. NOTE: on the MHR rig
- *  identity != rest — the rest pose is MHR's A-pose local frames. */
-USTRUCT(BlueprintType)
-struct ESTUARY_API FEstuaryBotPoseBone
-{
-    GENERATED_BODY()
-
-    /** MHR wire bone name. One of the 63 canonical names in wire order
-     *  (root, l_upleg, ..., c_head — authority: generated EstuaryMHRRig.h).
-     *  Wire name == SK_GestureSyncSource skeleton bone name (generated FBX),
-     *  so no client-side name remap exists. Wire key: bones[i].name. */
-    UPROPERTY(BlueprintReadWrite, Category="Estuary|BodyAnimation",
-              meta=(DisplayName="Name",
-                    ToolTip="MHR wire bone name (one of the 63 names enumerated in SDK_CONTRACT body_animation_stream)."))
-    FString Name;
-
-    /** Quaternion as FVector4 with components ordered [x, y, z, w] (float32).
-     *  LOCAL joint rotation in the MHR canonical frame (RH, +Y up, +Z forward);
-     *  w >= 0 per frame with per-bone cross-chunk sign-linking server-side.
-     *  Default is the identity quaternion (0,0,0,1) — NOT the rest pose.
-     *  Wire key: bones[i].quat (4-element array). */
-    UPROPERTY(BlueprintReadWrite, Category="Estuary|BodyAnimation",
-              meta=(DisplayName="Quat (xyzw)",
-                    ToolTip="LOCAL rotation quaternion [x, y, z, w] in the MHR canonical frame. Identity default = (0,0,0,1); identity != rest on the MHR rig."))
-    FVector4 Quat = FVector4(0.0, 0.0, 0.0, 1.0);
-};
 
 /** A single GestureSync-driven body-pose frame (one frame in the bot_pose stream).
  *
@@ -995,7 +995,7 @@ struct ESTUARY_API FEstuaryBotPoseBone
  *    sequence            -> FrameIndex         (0-based; -1 on terminator)
  *    time_code_sec       -> TimeCodeSec        (seconds from utterance start)
  *    fps                 -> Fps                (always 30)
- *    bones               -> Bones              (63 MHR wire bones, LOCAL quats xyzw)
+ *    quats               -> Quats              (126 LOCAL xyzw quats, wire order; un-flattened)
  *    hips_world          -> HipsWorld          (root-position delta, meters, agent frame)
  *    emit_epoch_ms       -> EmitEpochMs        (worker wall-clock; diagnostics only)
  *    is_final            -> bIsFinal           (true only on terminator frame)
@@ -1043,17 +1043,20 @@ struct ESTUARY_API FEstuaryBotPose
     int32 Fps = 30;
 
     /**
-     * Exactly 63 MHR wire bones in the canonical wire order (authority: SARAH
-     * models/rig.py via the generated EstuaryMHRRig.h — root, l_upleg, ...,
-     * c_head). Empty array on the terminator frame (FrameIndex == -1 /
-     * bIsFinal == true). Each entry carries a bone name and a LOCAL-rotation
-     * [x, y, z, w] quaternion. The body receiver DROPS any non-terminator
-     * frame whose count != 63 with a throttled Error (no legacy tolerance).
+     * One LOCAL-rotation quaternion per MHR-126 joint, in wire order, as an
+     * FVector4 ordered [x, y, z, w] — the wire's flat `quats` array
+     * (quats[4j..4j+3]) un-flattened by the Socket.IO bridge. Quats[j] is the
+     * joint named EstuaryMHR::kBoneNames[j] (== session descriptor
+     * joint_names[j]); it is local to EstuaryMHR::kBoneParents[j]. Exactly
+     * EstuaryMHR::kNumBones (126) entries on a renderable frame; empty on the
+     * terminator. The body receiver DROPS any non-terminator frame whose count
+     * != 126 with a throttled Error (no mixed-version tolerance). Identity is
+     * NOT the rest pose on the MHR rig.
      */
     UPROPERTY(BlueprintReadWrite, Category="Estuary|BodyAnimation",
-              meta=(DisplayName="Bones",
-                    ToolTip="63 MHR wire-bone LOCAL rotations (MHR63 canonical wire order — see SDK_CONTRACT body_animation_stream)."))
-    TArray<FEstuaryBotPoseBone> Bones;
+              meta=(DisplayName="Quats (xyzw)",
+                    ToolTip="126 MHR-126 LOCAL rotations [x, y, z, w] in wire order (Quats[j] is joint EstuaryMHR::kBoneNames[j] / session descriptor JointNames[j]). Empty on the terminator."))
+    TArray<FVector4> Quats;
 
     /**
      * Root-position delta in MHR canonical meters, agent frame (pelvis-centred;
@@ -1076,13 +1079,13 @@ struct ESTUARY_API FEstuaryBotPose
     int64 EmitEpochMs = 0;
 
     /**
-     * True only on the terminator frame (FrameIndex == -1, Bones empty).
+     * True only on the terminator frame (FrameIndex == -1, Quats empty).
      * Clients MUST NOT treat the terminator as a renderable frame —
      * it signals the end of the body-animation stream for this message_id.
      */
     UPROPERTY(BlueprintReadWrite, Category="Estuary|BodyAnimation",
               meta=(DisplayName="Is Final",
-                    ToolTip="True only on the terminator frame (sequence==-1, bones empty). Do not render."))
+                    ToolTip="True only on the terminator frame (sequence==-1, quats empty). Do not render."))
     bool bIsFinal = false;
 
     /** Returns true if this frame is the terminator (must not be rendered). */

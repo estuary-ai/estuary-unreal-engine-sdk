@@ -56,7 +56,7 @@ static constexpr int32 kAnimFrameBufferCapacity = 1024;
  *
  * Specializations live in EstuaryAnimationFrameBuffer.cpp:
  *   - FEstuaryBotAnimation (face — TMap<FString,float> blendshape weights)
- *   - FEstuaryBotPose      (body — TArray<FEstuaryBotPoseBone> + hips translations)
+ *   - FEstuaryBotPose      (body — TArray<FVector4> Quats, 126 MHR locals + hips translation)
  *
  * Frame requirements (duck-typed via specialization):
  *   - FrameT must expose `float TimeCodeSec` member

@@ -22,9 +22,18 @@
 // Audio clock: Both face and body receivers read SAME WeakAudioComp->GetPlaybackTimeSeconds()
 //             — cross-modality drift impossible by construction (sub-100 ms drift target
 //             trivially satisfied: there is no drift to measure).
-// Bone count: J=63 (MHR63 wire) — hard ingest gate (==EstuaryMHR::kNumBones), no
-//             legacy 22/52 tolerance; plus a session rig gate on
-//             session_info.animation_capabilities.body.rig ("mhr63").
+// Bone count: J=126 (MHR-126 wire, contract 1.64) — hard ingest gate
+//             (==EstuaryMHR::kNumBones), no legacy 22/52/63 tolerance; plus a session
+//             rig gate on session_info.animation_capabilities.body.rig
+//             (==EstuaryMHR::kRigId, "mhr126") and a once-per-session Warning when
+//             body.rig_version / the descriptor topology differ from the generated
+//             EstuaryMHRRig.h.
+// Source skeleton tolerance: wire joints missing from SK_GestureSyncSource (e.g. the
+//             63 mhr126-only twists / _null markers / jaw / tongue / eyes on a
+//             63-bone import) are still published but ignored by the source mesh; a
+//             present joint whose wire parent is missing is folded onto its nearest
+//             present ancestor (EstuaryBodyFrameTransform::ComposeLocalToAncestor —
+//             *_wrist absorbs *_wrist_twist). Logged ONCE per receiver.
 
 #pragma once
 
@@ -60,15 +69,17 @@ class USkeletalMeshComponent;
  *   - Buffers frames in TEstuaryAnimationFrameBuffer<FEstuaryBotPose>.
  *   - Each tick:
  *       1) Checks the session rig gate (session_info animation_capabilities.body.rig
- *          must be "mhr63" — mismatch disables the component with ONE Error log).
+ *          must be EstuaryMHR::kRigId "mhr126" — mismatch disables the component with
+ *          ONE Error log; rig_version / descriptor drift vs the header = ONE Warning).
  *       2) Resolves FEstuaryLiveLinkBridge::GetBodyPublisher() (no-op if unavailable).
  *       3) Reads WeakAudioComp->GetPlaybackTimeSeconds() (shared cross-modality clock).
- *       4) Interpolates against audio time (per-bone FQuat::Slerp + per-root FVector::Lerp).
- *       5) Applies MHR→UE coord conversion via EstuaryBodyFrameTransform::ToUEQuatFromMHR
- *          (PROVISIONAL formula until the Phase 5 FK solve — see that header).
- *       6) Publishes 63 FTransforms via Bridge.GetBodyPublisher()->PublishFrame — wire
- *          bone names ARE the SK_GestureSyncSource skeleton names (generated MHR FBX),
- *          so there is no name-remap layer; topology from generated EstuaryMHRRig.h.
+ *       4) Interpolates against audio time (per-joint FQuat::Slerp + per-root FVector::Lerp).
+ *       5) Folds joints whose wire parent is absent from SK_GestureSyncSource onto the
+ *          nearest present ancestor, then applies the MHR→UE coord conversion via
+ *          EstuaryBodyFrameTransform::ToUEQuatFromMHR (SOLVED map — see that header).
+ *       6) Publishes 126 FTransforms via Bridge.GetBodyPublisher()->PublishFrame — wire
+ *          bone names (EstuaryMHR::kBoneNames) ARE the SK_GestureSyncSource skeleton
+ *          names (generated MHR FBX), so there is no name-remap layer.
  *
  * Subject naming: <characterId>_Body_GestureSync. ResolveSubjectName helper appends
  * "_Body_GestureSync" suffix to the bare CharacterId from the sibling UEstuaryCharacterComponent.
@@ -86,7 +97,7 @@ class USkeletalMeshComponent;
 UCLASS(ClassGroup=(Estuary),
        meta=(BlueprintSpawnableComponent,
              DisplayName="Estuary Body Animation Receiver",
-             ToolTip="Production body-animation receiver. Buffers bot_pose frames (MHR 63-joint GestureSync wire), interpolates against the audio clock, applies the MHR→UE conversion, and publishes 63 FTransforms (wire bone names) via the body Live Link bridge. Drop on AEstuaryCharacter alongside UEstuaryCharacterComponent + UEstuaryAudioPlayerComponent."))
+             ToolTip="Production body-animation receiver. Buffers bot_pose frames (MHR 126-joint GestureSync wire), interpolates against the audio clock, applies the MHR→UE conversion, and publishes 126 FTransforms (wire bone names) via the body Live Link bridge. Drop on AEstuaryCharacter alongside UEstuaryCharacterComponent + UEstuaryAudioPlayerComponent."))
 class ESTUARY_API UEstuaryBodyAnimationReceiver : public UActorComponent
 {
     GENERATED_BODY()
@@ -261,7 +272,9 @@ private:
      *  stops advancing once the audio thread drains the queue. Idle frames stream
      *  at 30 fps from GestureSync and would all map to the same RelativeAudioTime,
      *  rendering as a single frozen pose. For idle-stream MessageIds (the
-     *  `__sarah_idle__` sentinel, or a legacy `idle:` prefix) we anchor
+     *  `__gesturesync_idle__` PREFIX — ids are unique per idle resume, e.g.
+     *  `__gesturesync_idle__#7` — or the legacy `__sarah_idle__` / `idle:`
+     *  prefixes from pre-rebrand workers) we anchor
      *  MessageWallClockOffset = FApp::GetCurrentTime() - latency-comp
      *  and derive RelativeAudioTime from the wall clock, so idle motion plays
      *  smoothly. Real (TTS-driven) utterances keep the audio-clock anchor as the
@@ -279,15 +292,20 @@ private:
 
     /** Rig gate latch (SDK_CONTRACT §session_info.animation_capabilities.body.rig).
      *  False until session_info has landed (SessionId non-empty) and body.rig has
-     *  been checked against "mhr63". On mismatch the component tick is disabled
-     *  permanently for the play session with ONE Error log — no silent frame
-     *  drops between mixed client/server versions (spec §8). */
+     *  been checked against EstuaryMHR::kRigId ("mhr126"). On mismatch the component
+     *  tick is disabled permanently for the play session with ONE Error log — no
+     *  silent frame drops between mixed client/server versions (spec §8). The same
+     *  latch emits the one-shot rig_version / descriptor drift Warnings. */
     bool bRigGateLatched = false;
 
-    /** 1 Hz throttle anchor for the bone-count Error in HandleBotPoseEvent
-     *  (non-terminator frames with Bones.Num() != EstuaryMHR::kNumBones are
+    /** 1 Hz throttle anchor for the joint-count Error in HandleBotPoseEvent
+     *  (non-terminator frames with Quats.Num() != EstuaryMHR::kNumBones are
      *  dropped with a LOUD Error, not Verbose — spec §8). */
     double LastBoneCountErrorLogSeconds = 0.0;
+
+    /** One-shot latch for the source-skeleton coverage log (wire joints missing
+     *  from SK_GestureSyncSource + joints folded onto a present ancestor). */
+    bool bLoggedSourceSkeletonCoverage = false;
 
     /** True only on the first frame of a new utterance; receiver calls
      *  Pub->EnsureSubject(SubjectName, BoneNames, BoneParents) to (re)build the
@@ -295,14 +313,26 @@ private:
     bool bSchemaEnsuredForCurrentMessage = false;
 
     /** Pre-allocated per-tick scratchpad to avoid per-tick allocation (Pitfall 6 —
-     *  Reserve(EstuaryMHR::kNumBones=63) at construction). Reused across HOLD +
-     *  active-publish paths. Index 0 = root with translation; rest pure rotation. */
+     *  Reserve(EstuaryMHR::kNumBones=126) at construction). Reused across HOLD +
+     *  active-publish paths. Index 0 = root with translation; rest pure rotation.
+     *  Index == wire index. */
     TArray<FTransform> LastPublishedTransforms;
 
+    /** Per-tick scratch: the interpolated MHR-frame wire locals as FQuat (input to
+     *  the ancestor fold). Reserve(kNumBones) at construction (Pitfall 6). */
+    TArray<FQuat> ScratchMhrLocals;
+
     /** Cached schema (passed to EnsureSubject on first publish of each new
-     *  utterance). 63-entry MHR wire-name array (wire name == skeleton bone name
-     *  on the generated MHR FBX) + 63-entry parent-index array from the generated
-     *  EstuaryMHR::kBoneParents table. */
+     *  utterance). 126-entry MHR wire-name array (EstuaryMHR::kBoneNames — wire
+     *  name == skeleton bone name on the generated MHR FBX) + 126-entry
+     *  EFFECTIVE parent array: EstuaryMHR::kBoneParents, except that a joint
+     *  present in SK_GestureSyncSource whose wire parent is absent is re-parented
+     *  to its nearest present ancestor (its published local is folded to match). */
     TArray<FName> CachedBoneNames;
     TArray<int32> CachedBoneParents;
+
+    /** SK_GestureSyncSource ref-skeleton bone index per wire joint (INDEX_NONE when
+     *  the joint is missing or the asset failed to load). Built with the schema so
+     *  the publish loop does no per-tick FindBoneIndex / FName construction. */
+    TArray<int32> CachedRefBoneIndices;
 };

@@ -6,8 +6,10 @@
 // (DiagnoseQuatResidual) annotated with ESTUARY_API so its implementation can
 // live in a tiny .cpp file.
 //
-// MHR wire frame (SDK_CONTRACT §body_animation_stream, MHR63):
+// MHR wire frame (SDK_CONTRACT §body_animation_stream, MHR-126 since 1.64):
 //   - LOCAL joint rotations, xyzw, RH, +Y up, +Z forward; positions in meters.
+//     The conversions below are per-bone and rig-agnostic (unchanged by the
+//     mhr63 -> mhr126 move).
 //   - Identity != rest: at rest the wire locals equal MHR's A-pose rest local
 //     frames (non-identity binds), NOT identity quats.
 // UE frame: left-handed, +Z up, +X forward, centimeters.
@@ -70,6 +72,36 @@ namespace EstuaryBodyFrameTransform
     {
         return FVector(InMHRHipsMeters.X * 100.0f, InMHRHipsMeters.Z * 100.0f,
                        InMHRHipsMeters.Y * 100.0f);
+    }
+
+    /** Fold wire LOCAL rotations up to an ancestor (frame-agnostic Hamilton product).
+     *
+     *  Locals[j] is joint j's local rotation relative to Parents[j] (-1 = root);
+     *  the table must satisfy Parents[j] < j (SDK_CONTRACT MhrRigDescriptor).
+     *  Returns Bone's rotation relative to TargetParent — an ancestor of Bone, or
+     *  -1 for model space — i.e. L[a_k] * ... * L[a_1] * L[Bone] over the wire
+     *  ancestors a_1..a_k strictly between TargetParent and Bone. With
+     *  TargetParent == Parents[Bone] it returns L[Bone] unchanged.
+     *
+     *  Used when the consuming skeleton lacks an intermediate wire joint: on the
+     *  mhr126 wire *_wrist is local to *_wrist_twist, so a source skeleton
+     *  without *_wrist_twist (the 63-bone SK_GestureSyncSource) must apply
+     *  L[wrist_twist] * L[wrist] under *_lowarm (contract §body_animation_stream).
+     *  ToUEQuatFromMHR is a proper-rotation conjugation of the quat axis part
+     *  (det of (x,y,z)->(-x,-z,-y) is +1), so folding before or after the
+     *  conversion is equivalent. Does not normalize (inputs are unit up to wire
+     *  rounding). */
+    inline FQuat ComposeLocalToAncestor(const FQuat* Locals, const int32* Parents,
+                                        int32 Bone, int32 TargetParent)
+    {
+        FQuat Result = Locals[Bone];
+        // Parents[j] < j strictly decreases the index, so the walk terminates
+        // (at -1 if TargetParent is not an ancestor: Result is then model space).
+        for (int32 A = Parents[Bone]; A >= 0 && A != TargetParent; A = Parents[A])
+        {
+            Result = Locals[A] * Result;
+        }
+        return Result;
     }
 
     /** Diagnostic categories. The 4 conversion failure modes plus None.

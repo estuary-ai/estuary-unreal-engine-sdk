@@ -303,7 +303,7 @@ void UEstuarySubsystem::BindBridgeSinks()
 
     // Phase 4: bot_pose — broadcast GestureSync body-animation frames to all registered characters
     // (no wire character_id — same broadcast-to-all pattern as bot_animation).
-    // Terminator frames (sequence==-1 / bones==[] / is_final==true) are filtered in
+    // Terminator frames (sequence==-1 / quats==[] / is_final==true) are filtered in
     // HandleBotPose; UEstuaryBodyAnimationReceiver never sees them.
     Bridge->OnBotPoseSink = [WeakThis](const FEstuaryBotPose& Pose)
     {
@@ -1151,7 +1151,7 @@ void UEstuarySubsystem::HandleBotPose(const FEstuaryBotPose& Pose)
     check(IsInGameThread());
 
     // Filter terminator frames here — body-animation receivers never see them.
-    // SDK_CONTRACT body_animation_stream: sequence==-1, bones==[], is_final==true marks end-of-stream.
+    // SDK_CONTRACT body_animation_stream: sequence==-1, quats==[], is_final==true marks end-of-stream.
     if (Pose.IsTerminator())
     {
         UE_LOG(LogEstuary, Verbose,

@@ -2,8 +2,8 @@
 //
 // Mirror of FEstuaryLiveLinkPublisher (face) with role swap: ULiveLinkAnimationRole
 // with FULL BoneNames + BoneParents + Transforms (vs. face's empty-bones hack —
-// Pitfall 4). Publishes 52 transforms per tick (22 body + 30 fingers, MetaHuman
-// skeleton order, post-remap).
+// Pitfall 4). Publishes one transform per wire joint per tick (126 on the mhr126
+// wire — count-agnostic: everything is sized from the EnsureSubject BoneNames).
 //
 // Lifecycle: registered by FEstuaryLiveLinkModule alongside the face publisher in
 // StartupModule (Pitfall 24 mirror — same OnPostWorldInit + OnModularFeatureRegistered
@@ -38,7 +38,7 @@
 class ILiveLinkClient;
 
 /**
- * FEstuaryBodyLiveLinkPublisher — Live Link source for GestureSync 52-bone body+finger animation.
+ * FEstuaryBodyLiveLinkPublisher — Live Link source for GestureSync MHR body+hand animation (126 joints on mhr126).
  *
  * Mirror of FEstuaryLiveLinkPublisher (face) with role swap: ULiveLinkAnimationRole
  * (transforms), NOT ULiveLinkBasicRole (curves), with FULL BoneNames + BoneParents +
@@ -101,8 +101,8 @@ private:
      *  calling EnsureSubject. Pitfall 7: keep UDataTable* access in core only. */
     struct FBodySubjectState
     {
-        TArray<FName>  BoneNames;            // 52 FNames in MetaHuman skeleton order (post-remap)
-        TArray<int32>  BoneParents;          // 52 parent indices (-1 == root); count must match BoneNames
+        TArray<FName>  BoneNames;            // one FName per wire joint (126 on mhr126; wire order)
+        TArray<int32>  BoneParents;          // parent index per joint (-1 == root); count must match BoneNames
         bool           bPushedStaticData = false;
         double         LastPublishedWorldTime = 0.0;  // monotonic guard — Live Link rejects
                                                        // duplicate-time frames ("subject is invalid"

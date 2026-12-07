@@ -389,9 +389,14 @@ void FEstuarySocketIOBridge::Connect(const FString& ServerUrl, const FEstuaryAut
 
                 // animation_capabilities (optional; older servers omit it).
                 // SDK_CONTRACT §session_info.animation_capabilities —
-                // { face: {active, provider}, body: {active, provider, rig} }.
-                // body.rig identifies the wire rig ("mhr63"); the body receiver
-                // hard-checks it and disables itself loudly on mismatch.
+                // { face: {active, provider},
+                //   body: {active, provider, rig, rig_version, descriptor} }.
+                // body.rig identifies the wire rig ("mhr126", 1.64); the body
+                // receiver hard-checks it and disables itself loudly on mismatch,
+                // and warns once when rig_version / the descriptor topology differ
+                // from the generated EstuaryMHRRig.h it was built with. Only the
+                // descriptor's joint_names + parents are kept (rest pose comes
+                // from the SK_GestureSyncSource ref skeleton).
                 // Unknown future modalities (e.g. gaze) are tolerated and ignored.
                 const TSharedPtr<FJsonObject>* CapsObj = nullptr;
                 if (JsonObj->TryGetObjectField(TEXT("animation_capabilities"), CapsObj)
@@ -410,14 +415,48 @@ void FEstuarySocketIOBridge::Connect(const FString& ServerUrl, const FEstuaryAut
                         (*BodyObj)->TryGetBoolField(TEXT("active"),     Out.AnimationCapabilities.Body.bActive);
                         (*BodyObj)->TryGetStringField(TEXT("provider"), Out.AnimationCapabilities.Body.Provider);
                         (*BodyObj)->TryGetStringField(TEXT("rig"),      Out.AnimationCapabilities.Body.Rig);
+                        (*BodyObj)->TryGetStringField(TEXT("rig_version"), Out.AnimationCapabilities.Body.RigVersion);
+
+                        const TSharedPtr<FJsonObject>* DescObj = nullptr;
+                        if ((*BodyObj)->TryGetObjectField(TEXT("descriptor"), DescObj)
+                            && DescObj != nullptr && DescObj->IsValid())
+                        {
+                            const TArray<TSharedPtr<FJsonValue>>* NamesArr = nullptr;
+                            if ((*DescObj)->TryGetArrayField(TEXT("joint_names"), NamesArr) && NamesArr)
+                            {
+                                TArray<FString>& Names = Out.AnimationCapabilities.Body.JointNames;
+                                Names.Reserve(NamesArr->Num());
+                                for (const TSharedPtr<FJsonValue>& V : *NamesArr)
+                                {
+                                    FString Name;
+                                    if (V.IsValid()) { V->TryGetString(Name); }
+                                    Names.Add(MoveTemp(Name));  // keep wire index alignment
+                                }
+                            }
+                            const TArray<TSharedPtr<FJsonValue>>* ParentsArr = nullptr;
+                            if ((*DescObj)->TryGetArrayField(TEXT("parents"), ParentsArr) && ParentsArr)
+                            {
+                                TArray<int32>& Parents = Out.AnimationCapabilities.Body.JointParents;
+                                Parents.Reserve(ParentsArr->Num());
+                                for (const TSharedPtr<FJsonValue>& V : *ParentsArr)
+                                {
+                                    double P = -2.0;  // -2 = malformed (never a legal parent)
+                                    if (V.IsValid()) { V->TryGetNumber(P); }
+                                    Parents.Add(static_cast<int32>(P));
+                                }
+                            }
+                        }
                     }
                 }
 
                 UE_LOG(LogEstuary, Verbose,
-                    TEXT("[Bridge] session_info parsed: session=%s conv=%s body_active=%d body_rig=%s face_active=%d"),
+                    TEXT("[Bridge] session_info parsed: session=%s conv=%s body_active=%d body_rig=%s "
+                         "body_rig_version=%s descriptor_joints=%d face_active=%d"),
                     *Out.SessionId, *Out.ConversationId,
                     Out.AnimationCapabilities.Body.bActive ? 1 : 0,
                     Out.AnimationCapabilities.Body.Rig.IsEmpty() ? TEXT("<none>") : *Out.AnimationCapabilities.Body.Rig,
+                    Out.AnimationCapabilities.Body.RigVersion.IsEmpty() ? TEXT("<none>") : *Out.AnimationCapabilities.Body.RigVersion,
+                    Out.AnimationCapabilities.Body.JointNames.Num(),
                     Out.AnimationCapabilities.Face.bActive ? 1 : 0);
 
                 // Warn once per unknown field (Pitfall 19 schema-drift guard).
@@ -705,7 +744,7 @@ void FEstuarySocketIOBridge::Connect(const FString& ServerUrl, const FEstuaryAut
     // memory_updated — newly extracted memories pushed after a conversation ends
     // (SDK_CONTRACT §memory_push / MemoryUpdatedEvent). Top-level keys are snake_case;
     // new_memories[] items use camelCase keys (Memory.to_dict()). Array-of-objects parse
-    // mirrors the bot_pose `bones` loop.
+    // (TryGetArrayField + per-entry object check, skip malformed entries).
     {
         TWeakPtr<FEstuarySocketIOBridge> WeakSelf = AsWeak();
         Impl->Socket->OnEvent(
@@ -1300,10 +1339,12 @@ void FEstuarySocketIOBridge::Connect(const FString& ServerUrl, const FEstuaryAut
     }
 
     // bot_pose — GestureSync-driven body-animation frames at 30 fps (body_animation_stream).
-    // 63 MHR wire bones per frame (LOCAL quaternions [x,y,z,w] in the MHR canonical
-    // frame) plus the root-position delta; sequence==-1 / bones==[] / is_final==true
-    // marks the terminator (filtered by subsystem). The parse loop iterates
-    // BonesArr->Num(); the receiver enforces the ==63 count gate at ingest.
+    // MHR-126 wire (1.64): a FLAT `quats` array of 126 x [x,y,z,w] LOCAL quaternions
+    // (MHR canonical frame, wire order — joint j = quats[4j..4j+3]) plus the
+    // root-position delta; sequence==-1 / quats==[] / is_final==true marks the
+    // terminator (filtered by subsystem). The parse un-flattens whatever length
+    // arrives; the receiver enforces the ==EstuaryMHR::kNumBones count gate at
+    // ingest. The retired mhr63 `bones: [{name, quat}]` array is not read.
     {
         TWeakPtr<FEstuarySocketIOBridge, ESPMode::ThreadSafe> WeakSelf = AsWeak();
         Impl->Socket->OnEvent(
@@ -1335,7 +1376,7 @@ void FEstuarySocketIOBridge::Connect(const FString& ServerUrl, const FEstuaryAut
                 //   sequence            -> FrameIndex   (-1 on terminator)
                 //   time_code_sec       -> TimeCodeSec
                 //   fps                 -> Fps          (default 30)
-                //   bones               -> Bones        (array of {name, quat:[x,y,z,w]})
+                //   quats               -> Quats        (flat 4N numbers -> N FVector4 xyzw)
                 //   hips_world          -> HipsWorld    (3-element array of numbers)
                 //   emit_epoch_ms       -> EmitEpochMs
                 //   is_final            -> bIsFinal
@@ -1372,47 +1413,47 @@ void FEstuarySocketIOBridge::Connect(const FString& ServerUrl, const FEstuaryAut
                     }
                 }
 
-                // Parse bones: wire shape is an array of objects, each {name: string, quat: [x,y,z,w]}.
-                const TArray<TSharedPtr<FJsonValue>>* BonesArr = nullptr;
-                if (Obj->TryGetArrayField(TEXT("bones"), BonesArr) && BonesArr)
+                // Parse quats: FLAT number array, 4 per joint in wire order
+                // (joint j = quats[4j..4j+3], xyzw). Names are NOT on the wire —
+                // joint j is EstuaryMHR::kBoneNames[j]. A non-multiple-of-4 length
+                // or any non-numeric entry invalidates the whole frame (Quats left
+                // empty), so the receiver's count gate drops it LOUDLY instead of
+                // rendering a half-parsed pose (identity != rest on the MHR rig).
+                const TArray<TSharedPtr<FJsonValue>>* QuatsArr = nullptr;
+                if (Obj->TryGetArrayField(TEXT("quats"), QuatsArr) && QuatsArr)
                 {
-                    Parsed.Bones.Reserve(BonesArr->Num());
-                    for (const TSharedPtr<FJsonValue>& BoneVal : *BonesArr)
+                    const int32 NumValues = QuatsArr->Num();
+                    if (NumValues % 4 != 0)
                     {
-                        if (!BoneVal.IsValid() || BoneVal->Type != EJson::Object)
+                        UE_LOG(LogEstuary, Verbose,
+                            TEXT("[Bridge] bot_pose: quats length %d is not a multiple of 4 — frame invalid."),
+                            NumValues);
+                    }
+                    else
+                    {
+                        const int32 NumJoints = NumValues / 4;
+                        Parsed.Quats.Reserve(NumJoints);
+                        bool bAllNumeric = true;
+                        for (int32 J = 0; J < NumJoints && bAllNumeric; ++J)
+                        {
+                            double C[4] = { 0.0, 0.0, 0.0, 1.0 };
+                            for (int32 K = 0; K < 4; ++K)
+                            {
+                                const TSharedPtr<FJsonValue>& V = (*QuatsArr)[4 * J + K];
+                                if (!V.IsValid() || !V->TryGetNumber(C[K]))
+                                {
+                                    bAllNumeric = false;
+                                    break;
+                                }
+                            }
+                            Parsed.Quats.Add(FVector4(C[0], C[1], C[2], C[3]));
+                        }
+                        if (!bAllNumeric)
                         {
                             UE_LOG(LogEstuary, Verbose,
-                                TEXT("[Bridge] bot_pose: skipping non-object bone entry."));
-                            continue;
+                                TEXT("[Bridge] bot_pose: non-numeric entry in quats — frame invalid."));
+                            Parsed.Quats.Reset();
                         }
-                        const TSharedPtr<FJsonObject> BoneObj = BoneVal->AsObject();
-                        if (!BoneObj.IsValid()) { continue; }
-
-                        FEstuaryBotPoseBone Bone;
-                        if (!BoneObj->TryGetStringField(TEXT("name"), Bone.Name))
-                        {
-                            UE_LOG(LogEstuary, Verbose,
-                                TEXT("[Bridge] bot_pose: skipping bone missing 'name' field."));
-                            continue;
-                        }
-
-                        const TArray<TSharedPtr<FJsonValue>>* QuatArr = nullptr;
-                        if (!BoneObj->TryGetArrayField(TEXT("quat"), QuatArr) || !QuatArr || QuatArr->Num() < 4)
-                        {
-                            UE_LOG(LogEstuary, Verbose,
-                                TEXT("[Bridge] bot_pose: skipping bone '%s' with malformed quat array."),
-                                *Bone.Name);
-                            continue;
-                        }
-
-                        double Qx = 0.0, Qy = 0.0, Qz = 0.0, Qw = 1.0;
-                        (*QuatArr)[0]->TryGetNumber(Qx);
-                        (*QuatArr)[1]->TryGetNumber(Qy);
-                        (*QuatArr)[2]->TryGetNumber(Qz);
-                        (*QuatArr)[3]->TryGetNumber(Qw);
-                        Bone.Quat = FVector4(Qx, Qy, Qz, Qw);
-
-                        Parsed.Bones.Add(MoveTemp(Bone));
                     }
                 }
 

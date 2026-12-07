@@ -78,8 +78,9 @@ UEstuaryBodyAnimationReceiver::UEstuaryBodyAnimationReceiver()
 {
     PrimaryComponentTick.bCanEverTick = true;
     PrimaryComponentTick.bStartWithTickEnabled = true;
-    // Pitfall 6: pre-allocate the per-tick scratchpad so the publish path never reallocates.
+    // Pitfall 6: pre-allocate the per-tick scratchpads so the publish path never reallocates.
     LastPublishedTransforms.Reserve(EstuaryMHR::kNumBones);
+    ScratchMhrLocals.Reserve(EstuaryMHR::kNumBones);
 }
 
 void UEstuaryBodyAnimationReceiver::BeginPlay()
@@ -273,29 +274,80 @@ void UEstuaryBodyAnimationReceiver::TickComponent(
     // -----------------------------------------------------------------
     // Rig gate (SDK_CONTRACT §session_info.animation_capabilities.body.rig;
     // spec §8 — loud failure, no silent mixed-version frame drops). This
-    // receiver speaks ONLY the MHR63 wire; if the server declares any other
-    // rig, disable the component tick permanently with ONE Error log. The
-    // check latches once session_info has landed (SessionId non-empty);
-    // servers that omit the rig field (bPresent false or empty Rig) pass —
-    // the ==63 ingest count gate below still catches a wrong wire.
+    // receiver speaks ONLY the MHR-126 wire (EstuaryMHR::kRigId, contract
+    // 1.64); if the server declares any other rig (e.g. the retired "mhr63"),
+    // disable the component tick permanently with ONE Error log. The check
+    // latches once session_info has landed (SessionId non-empty); servers
+    // that omit the rig field (bPresent false or empty Rig) pass — the ==126
+    // ingest count gate below still catches a wrong wire. rig_version and the
+    // descriptor topology are compared with the generated EstuaryMHRRig.h and
+    // only WARN (contract: rig_version is informational for bundled rigs).
     // -----------------------------------------------------------------
     if (!bRigGateLatched)
     {
         const FEstuarySessionInfo Info = Sub->GetSessionInfo();
         if (!Info.SessionId.IsEmpty())
         {
+            const FEstuaryAnimationModalityCapability& Body = Info.AnimationCapabilities.Body;
             if (Info.AnimationCapabilities.bPresent
-                && !Info.AnimationCapabilities.Body.Rig.IsEmpty()
-                && Info.AnimationCapabilities.Body.Rig != TEXT("mhr63"))
+                && !Body.Rig.IsEmpty()
+                && Body.Rig != EstuaryMHR::kRigId)
             {
                 UE_LOG(LogEstuary, Error,
-                    TEXT("[BodyAnimReceiver] session_info body.rig='%s' != 'mhr63' — this "
-                         "client only speaks the MHR63 wire. Body animation DISABLED for "
+                    TEXT("[BodyAnimReceiver] session_info body.rig='%s' != '%s' — this "
+                         "client only speaks the %s wire. Body animation DISABLED for "
                          "this session (component tick off). Update the server or the "
                          "plugin so both sides are on the same rig."),
-                    *Info.AnimationCapabilities.Body.Rig);
+                    *Body.Rig, EstuaryMHR::kRigId, EstuaryMHR::kRigId);
                 SetComponentTickEnabled(false);
                 return;
+            }
+
+            if (!Body.RigVersion.IsEmpty() && Body.RigVersion != EstuaryMHR::kRigVersion)
+            {
+                UE_LOG(LogEstuary, Warning,
+                    TEXT("[BodyAnimReceiver] session_info body.rig_version='%s' != '%s' "
+                         "(the EstuaryMHRRig.h this plugin was built with). The server's "
+                         "rig descriptor differs — rest pose and/or topology may not match "
+                         "SK_GestureSyncSource. Regenerate the header with "
+                         "scripts/generate_mhr_wire_assets.py and re-import the source "
+                         "skeleton if motion looks wrong."),
+                    *Body.RigVersion, EstuaryMHR::kRigVersion);
+            }
+
+            // Descriptor topology vs the header (names + parents, wire order).
+            // The receiver indexes frames by EstuaryMHR::kBoneNames/kBoneParents,
+            // so a drift here means mis-named joints — warn loudly, once.
+            if (Body.JointNames.Num() > 0 || Body.JointParents.Num() > 0)
+            {
+                if (Body.JointNames.Num() != EstuaryMHR::kNumBones
+                    || Body.JointParents.Num() != EstuaryMHR::kNumBones)
+                {
+                    UE_LOG(LogEstuary, Warning,
+                        TEXT("[BodyAnimReceiver] session_info body.descriptor has %d joint_names / "
+                             "%d parents; this build expects %d (EstuaryMHRRig.h, %s). Frames "
+                             "with a different joint count will be dropped."),
+                        Body.JointNames.Num(), Body.JointParents.Num(),
+                        EstuaryMHR::kNumBones, EstuaryMHR::kRigVersion);
+                }
+                else
+                {
+                    for (int32 i = 0; i < EstuaryMHR::kNumBones; ++i)
+                    {
+                        if (Body.JointNames[i] != EstuaryMHR::kBoneNames[i]
+                            || Body.JointParents[i] != EstuaryMHR::kBoneParents[i])
+                        {
+                            UE_LOG(LogEstuary, Warning,
+                                TEXT("[BodyAnimReceiver] session_info body.descriptor disagrees "
+                                     "with EstuaryMHRRig.h at wire index %d: server '%s' (parent "
+                                     "%d) vs header '%s' (parent %d). Joints will be published "
+                                     "under the header's names — regenerate the header."),
+                                i, *Body.JointNames[i], Body.JointParents[i],
+                                EstuaryMHR::kBoneNames[i], EstuaryMHR::kBoneParents[i]);
+                            break;
+                        }
+                    }
+                }
             }
             bRigGateLatched = true;
         }
@@ -509,10 +561,11 @@ void UEstuaryBodyAnimationReceiver::TickComponent(
     // Interpolate against audio time (per-bone Slerp + per-hips Lerp).
     // -----------------------------------------------------------------
     const FEstuaryBotPose Interp = Buffer.GetInterpolatedFrame(RelativeAudioTime);
-    if (Interp.Bones.Num() == 0) { return; }
-    // J=63 enforced at the ingest gate (HandleBotPoseEvent); iterate
-    // Bones.Num() defensively anyway.
-    const int32 NumBones = Interp.Bones.Num();
+    // J=126 enforced at the ingest gate (HandleBotPoseEvent). The schema and
+    // the fold below are index-aligned with EstuaryMHR::kBoneNames/kBoneParents,
+    // so anything else is refused rather than mis-indexed.
+    if (Interp.Quats.Num() != EstuaryMHR::kNumBones) { return; }
+    constexpr int32 NumBones = EstuaryMHR::kNumBones;
 
     // (2026-06-09) Removed the 4 Hz [DIAG] per-bone quat dump — it was the main
     // log-spam offender and is superseded by the throttled [BodyDiag] telemetry
@@ -524,40 +577,8 @@ void UEstuaryBodyAnimationReceiver::TickComponent(
     // Schema = (BoneNames, BoneParents) tuple passed to publisher's
     // EnsureSubject so the Live Link static data is built once per
     // (subject, schema) pair. The downstream IK Retargeter asset is the actual
-    // parent map; the BoneParents here is informational for the Live Link panel.
-    // -----------------------------------------------------------------
-    if (!bSchemaEnsuredForCurrentMessage)
-    {
-        // MHR63 topology from the generated EstuaryMHRRig.h (authority: SARAH
-        // models/rig.py MHR_J63_PARENTS via scripts/generate_mhr_wire_assets.py).
-        // Wire bone names ARE the SK_GestureSyncSource skeleton bone names (the
-        // FBX is generated in wire order/names), so the schema publishes wire
-        // FNames directly — no name-remap layer. A correct parent table matters:
-        // a prior placeholder ("everything child of root") corrupted the LiveLink
-        // skeleton hierarchy and broke parent-relative pose evaluation in
-        // LiveLinkPose. The downstream IK Retargeter asset is the actual
-        // cross-skeleton map; this hierarchy feeds the Live Link panel +
-        // LiveLinkPose evaluation.
-        CachedBoneNames.Reset(NumBones);
-        CachedBoneParents.Reset(NumBones);
-        for (int32 i = 0; i < NumBones; ++i)
-        {
-            CachedBoneNames.Add(FName(*Interp.Bones[i].Name));
-            const int32 ParentIdx = (i < EstuaryMHR::kNumBones) ? EstuaryMHR::kBoneParents[i] : -1;
-            CachedBoneParents.Add(ParentIdx);
-        }
-        Pub->EnsureSubject(SubjectName, CachedBoneNames, CachedBoneParents);
-        bSchemaEnsuredForCurrentMessage = true;
-    }
-
-    // -----------------------------------------------------------------
-    // MHR→UE conversion into LastPublishedTransforms. No name-remap layer:
-    // wire bone names ARE the SK_GestureSyncSource skeleton names (generated
-    // MHR FBX in wire order/names).
-    // EstuaryBodyFrameTransform::ToUEQuatFromMHR — PROVISIONAL component map
-    // until the Phase 5 FK solve against the imported MHR skeleton re-pins it.
-    // EstuaryBodyFrameTransform::ToUEHipsFromMHR — meters-passthrough Y-mirror
-    // (units decision re-derived in Phase 5, documented in the header).
+    // cross-skeleton map; the BoneParents here feed the Live Link panel and
+    // world-space evaluation of the subject.
     // -----------------------------------------------------------------
     // Bind-pose local-to-parent translations come from the consumer skeleton
     // (SK_GestureSyncSource) so non-root bones publish their NATURAL rest
@@ -567,6 +588,8 @@ void UEstuaryBodyAnimationReceiver::TickComponent(
     // provides the rest-rotation fallback used by the FingerPolicy override
     // below (identity != rest on the MHR rig — no separate rest constants).
     // For the root we ADD the MHR root delta on top of the bind translation.
+    // Resolved BEFORE the schema: the schema depends on which wire joints the
+    // source skeleton actually has.
     const FReferenceSkeleton* RefSkel = nullptr;
     {
         static USkeletalMesh* GestureSyncSrcMesh = LoadObject<USkeletalMesh>(nullptr,
@@ -576,6 +599,116 @@ void UEstuaryBodyAnimationReceiver::TickComponent(
             RefSkel = &GestureSyncSrcMesh->GetRefSkeleton();
         }
     }
+
+    if (!bSchemaEnsuredForCurrentMessage)
+    {
+        // MHR-126 topology from the generated EstuaryMHRRig.h (authority: SARAH
+        // models/rig.py MHR126_NAMES + MHR_J126_PARENTS via
+        // scripts/generate_mhr_wire_assets.py). Wire bone names ARE the
+        // SK_GestureSyncSource skeleton bone names (the FBX is generated from the
+        // same MHR rig), so the schema publishes wire FNames directly — no
+        // name-remap layer. A correct parent table matters: a prior placeholder
+        // ("everything child of root") corrupted the LiveLink skeleton hierarchy.
+        //
+        // Source-skeleton tolerance (mhr126 move, 2026-12): SK_GestureSyncSource
+        // was authored for the retired 63-joint wire and may lack the 63
+        // mhr126-only joints (limb/neck twists, *_null markers, jaw/teeth/tongue,
+        // eyes). LiveLinkPose applies each subject bone's LOCAL transform under
+        // the MESH parent and silently ignores subject bones the mesh lacks, so:
+        //   - missing joints are still published (harmless; a 126-bone re-import
+        //     picks them up with no code change), keeping index == wire index;
+        //   - a PRESENT joint whose wire parent is missing gets its EFFECTIVE
+        //     parent = nearest present wire ancestor, and its published local is
+        //     folded to match (ComposeLocalToAncestor). On a 63-bone skeleton that
+        //     is exactly *_wrist: wire parent *_wrist_twist is absent, so the
+        //     wrist publishes L[wrist_twist] * L[wrist] under *_lowarm.
+        CachedBoneNames.Reset(NumBones);
+        CachedRefBoneIndices.Reset(NumBones);
+        CachedBoneParents.Reset(NumBones);
+        for (int32 i = 0; i < NumBones; ++i)
+        {
+            const FName BoneName(EstuaryMHR::kBoneNames[i]);
+            CachedBoneNames.Add(BoneName);
+            CachedRefBoneIndices.Add(RefSkel ? RefSkel->FindBoneIndex(BoneName) : INDEX_NONE);
+        }
+
+        const bool bLogCoverage = !bLoggedSourceSkeletonCoverage;
+        int32   NumMissing = 0;
+        FString MissingNames;
+        FString FoldedJoints;
+        for (int32 i = 0; i < NumBones; ++i)
+        {
+            const int32 WireParent = EstuaryMHR::kBoneParents[i];
+            int32 EffectiveParent  = WireParent;
+            if (RefSkel && CachedRefBoneIndices[i] != INDEX_NONE)
+            {
+                while (EffectiveParent >= 0 && CachedRefBoneIndices[EffectiveParent] == INDEX_NONE)
+                {
+                    EffectiveParent = EstuaryMHR::kBoneParents[EffectiveParent];
+                }
+                if (bLogCoverage && EffectiveParent != WireParent)
+                {
+                    FoldedJoints += FString::Printf(TEXT("%s%s->%s"),
+                        FoldedJoints.IsEmpty() ? TEXT("") : TEXT(", "),
+                        EstuaryMHR::kBoneNames[i],
+                        EffectiveParent >= 0 ? EstuaryMHR::kBoneNames[EffectiveParent] : TEXT("<model>"));
+                }
+            }
+            else if (RefSkel)
+            {
+                ++NumMissing;
+                if (bLogCoverage)
+                {
+                    MissingNames += FString::Printf(TEXT("%s%s"),
+                        MissingNames.IsEmpty() ? TEXT("") : TEXT(", "), EstuaryMHR::kBoneNames[i]);
+                }
+            }
+            CachedBoneParents.Add(EffectiveParent);
+        }
+
+        // ONE log per receiver (the skeleton asset is process-static, so the
+        // coverage never changes between utterances).
+        if (bLogCoverage)
+        {
+            bLoggedSourceSkeletonCoverage = true;
+            if (!RefSkel)
+            {
+                UE_LOG(LogEstuary, Warning,
+                    TEXT("[BodyAnimReceiver] SK_GestureSyncSource not found at "
+                         "/Game/Estuary/IKRetargeters — publishing raw %s wire locals with "
+                         "zero bind translations (the subject will collapse toward its root). "
+                         "Import the MHR source skeleton (see plugin CLAUDE.md)."),
+                    EstuaryMHR::kRigId);
+            }
+            else if (NumMissing > 0)
+            {
+                UE_LOG(LogEstuary, Display,
+                    TEXT("[BodyAnimReceiver] SK_GestureSyncSource lacks %d of %d %s wire joints "
+                         "(published to Live Link but ignored by the source mesh): %s. Folded onto "
+                         "the nearest present ancestor: %s. Re-import the 126-joint MHR skeleton "
+                         "to drive them (plugin CLAUDE.md > 'Re-authoring the GestureSync source "
+                         "assets for mhr126')."),
+                    NumMissing, NumBones, EstuaryMHR::kRigId, *MissingNames,
+                    FoldedJoints.IsEmpty() ? TEXT("<none>") : *FoldedJoints);
+            }
+        }
+
+        Pub->EnsureSubject(SubjectName, CachedBoneNames, CachedBoneParents);
+        bSchemaEnsuredForCurrentMessage = true;
+    }
+
+    // -----------------------------------------------------------------
+    // Fold + MHR→UE conversion into LastPublishedTransforms. No name-remap
+    // layer: wire bone names ARE the SK_GestureSyncSource skeleton names.
+    // EstuaryBodyFrameTransform::ToUEQuatFromMHR / ToUEHipsFromMHR — SOLVED
+    // per-bone component maps (rig-agnostic; see that header).
+    // -----------------------------------------------------------------
+    ScratchMhrLocals.Reset(NumBones);
+    for (const FVector4& Q : Interp.Quats)
+    {
+        ScratchMhrLocals.Add(FQuat(Q.X, Q.Y, Q.Z, Q.W));
+    }
+    const TArray<FTransform>* RefBonePose = RefSkel ? &RefSkel->GetRefBonePose() : nullptr;
 
     // Resume blend arming (2026-06-10): first active publish after an interrupt
     // or HOLD gap. Snapshot the held pose as the blend SOURCE before the build
@@ -595,20 +728,21 @@ void UEstuaryBodyAnimationReceiver::TickComponent(
     LastPublishedTransforms.Reset(NumBones);
     for (int32 i = 0; i < NumBones; ++i)
     {
-        // Wire name == skeleton bone name (generated MHR FBX) — no remap layer.
-        const FName WireBoneName(*Interp.Bones[i].Name);
-
-        const FQuat InQuat(
-            Interp.Bones[i].Quat.X, Interp.Bones[i].Quat.Y,
-            Interp.Bones[i].Quat.Z, Interp.Bones[i].Quat.W);
-        // MHR→UE conversion — PROVISIONAL formula until the Phase 5 FK solve
-        // (see EstuaryBodyFrameTransform.h).
-        const FQuat OutQuat = EstuaryBodyFrameTransform::ToUEQuatFromMHR(InQuat);
+        // Local relative to the EFFECTIVE parent (== wire parent unless the
+        // source skeleton lacks it — then fold the missing ancestors in, in the
+        // MHR frame; the conversion below is a homomorphism so order is moot).
+        const int32 EffectiveParent = CachedBoneParents[i];
+        const FQuat MhrLocal = (EffectiveParent == EstuaryMHR::kBoneParents[i])
+            ? ScratchMhrLocals[i]
+            : EstuaryBodyFrameTransform::ComposeLocalToAncestor(
+                  ScratchMhrLocals.GetData(), EstuaryMHR::kBoneParents, i, EffectiveParent);
+        const FQuat OutQuat = EstuaryBodyFrameTransform::ToUEQuatFromMHR(MhrLocal);
 
         // Bind-local translation + scale from the source SK ref skeleton (the ref
-        // pose IS the MHR A-pose). Wire names match the skeleton 1:1, so this
-        // lookup hits for every bone on a healthy import; a persistent miss means
-        // the FBX import is broken (Phase 5 import audit asserts names/order).
+        // pose IS the MHR A-pose). Wire names match the skeleton 1:1 (index cached
+        // with the schema). Joints the skeleton lacks (mhr126-only joints on a
+        // 63-bone import) publish zero translation / unit scale — the source mesh
+        // ignores them anyway (one-shot coverage log above).
         //
         // SCALE (2026-07-03, found by the Task 25 PIE smoke): the Blender-built
         // FBX carries the m→cm conversion as a ×100 SCALE on the 'root' bone,
@@ -622,14 +756,11 @@ void UEstuaryBodyAnimationReceiver::TickComponent(
         // LiveLink regardless of import style.
         FVector BindLocalT = FVector::ZeroVector;
         FVector BindLocalScale = FVector::OneVector;
-        if (RefSkel)
+        const int32 RefIdx = CachedRefBoneIndices[i];
+        if (RefBonePose && RefBonePose->IsValidIndex(RefIdx))
         {
-            const int32 ChildIdx = RefSkel->FindBoneIndex(WireBoneName);
-            if (ChildIdx != INDEX_NONE)
-            {
-                BindLocalT = RefSkel->GetRefBonePose()[ChildIdx].GetTranslation();
-                BindLocalScale = RefSkel->GetRefBonePose()[ChildIdx].GetScale3D();
-            }
+            BindLocalT     = (*RefBonePose)[RefIdx].GetTranslation();
+            BindLocalScale = (*RefBonePose)[RefIdx].GetScale3D();
         }
 
         FTransform Xform;
@@ -690,35 +821,32 @@ void UEstuaryBodyAnimationReceiver::TickComponent(
 
     // -----------------------------------------------------------------
     // FingerPolicy override.
-    // Non-finger MHR63 bones always Driven by GestureSync frames; finger bones
-    // (the interleaved sets 23-39 ∪ 44-60 — see EstuaryMHR::IsFingerIndex) follow
-    // the policy. Driven (default) plays GestureSync frames pass-through.
+    // Non-finger MHR-126 joints always Driven by GestureSync frames; finger joints
+    // (the sets 42-63 ∪ 78-99 incl. the *_null tips — see EstuaryMHR::IsFingerIndex)
+    // follow the policy. Driven (default) plays GestureSync frames pass-through.
     // The hold-last-pose path above already covers no-frames behavior for
     // all bones — this branch ONLY overrides fingers when GestureSync frames are
     // flowing and the operator has selected a non-Driven policy.
     // -----------------------------------------------------------------
     if (FingerPolicy != EEstuaryFingerPolicy::Driven)
     {
-        // MHR63 fingers are NOT a contiguous tail: right fingers 23-39 and left
-        // fingers 44-60 interleave with clavicles/neck/head, so the old
-        // FingerStartIdx=22 split is invalid. Membership comes from the generated
+        // MHR-126 fingers are NOT a contiguous tail: right fingers 42-63 and left
+        // fingers 78-99 interleave with arm twists/clavicles, so no single split
+        // index works. Membership comes from the generated
         // EstuaryMHR::IsFingerIndex (kRightFingerFirst/Last + kLeftFingerFirst/Last).
-        for (int32 i = 0; i < LastPublishedTransforms.Num() && i < CachedBoneNames.Num(); ++i)
+        for (int32 i = 0; i < LastPublishedTransforms.Num() && i < CachedRefBoneIndices.Num(); ++i)
         {
             if (!EstuaryMHR::IsFingerIndex(i)) { continue; }
 
             // Rest rotation for this finger bone comes from the source SK ref
             // skeleton — the ref pose IS the MHR A-pose, and identity != rest on
-            // the MHR rig (non-identity binds). Identity fallback only when the
-            // SK asset failed to load (the BeginPlay warning path already fired).
+            // the MHR rig (non-identity binds). Identity fallback when the SK
+            // asset failed to load or lacks the joint (e.g. *_null tips on a
+            // 63-bone import — the source mesh ignores those anyway).
             FQuat RestQ = FQuat::Identity;
-            if (RefSkel)
+            if (RefBonePose && RefBonePose->IsValidIndex(CachedRefBoneIndices[i]))
             {
-                const int32 BoneIdx = RefSkel->FindBoneIndex(CachedBoneNames[i]);
-                if (BoneIdx != INDEX_NONE)
-                {
-                    RestQ = RefSkel->GetRefBonePose()[BoneIdx].GetRotation();
-                }
+                RestQ = (*RefBonePose)[CachedRefBoneIndices[i]].GetRotation();
             }
 
             switch (FingerPolicy)
@@ -815,12 +943,15 @@ void UEstuaryBodyAnimationReceiver::HandleBotPoseEvent(const FEstuaryBotPose& Po
         InterruptedMessageId.Empty();
     }
 
-    // Hard count gate: the MHR63 wire is exactly 63 bones — the legacy 22/52
-    // tolerance is DELETED (SMPL-X retired wholesale; mixed versions must fail
-    // LOUDLY, spec §8 — Error at 1 Hz, not Verbose). Terminators are filtered
-    // by the subsystem before dispatch — receiver never sees them — but the
-    // buffer's Push silently ignores them too.
-    if (!Pose.IsTerminator() && Pose.Bones.Num() != EstuaryMHR::kNumBones)
+    // Hard count gate: the MHR-126 wire is exactly 126 joints (504 flat quat
+    // values) — the legacy 22/52 SMPL-X and 63-joint mhr63 shapes are NOT
+    // tolerated (mixed versions must fail LOUDLY, spec §8 — Error at 1 Hz, not
+    // Verbose). A frame the bridge could not parse (non-multiple-of-4 length,
+    // non-numeric entry, or the retired `bones` array) arrives with 0 quats and
+    // is dropped here too. Terminators are filtered by the subsystem before
+    // dispatch — receiver never sees them — but the buffer's Push silently
+    // ignores them too.
+    if (!Pose.IsTerminator() && Pose.Quats.Num() != EstuaryMHR::kNumBones)
     {
         const double NowSeconds = FPlatformTime::Seconds();
         constexpr double kBoneCountErrorIntervalSeconds = 1.0;
@@ -828,10 +959,12 @@ void UEstuaryBodyAnimationReceiver::HandleBotPoseEvent(const FEstuaryBotPose& Po
         {
             LastBoneCountErrorLogSeconds = NowSeconds;
             UE_LOG(LogEstuary, Error,
-                TEXT("[BodyAnimReceiver] Dropping bot_pose frame with unexpected bone count: "
-                     "got=%d expected=%d (msg=%s seq=%d). Server rig and client are out of "
-                     "sync — check session_info animation_capabilities.body.rig."),
-                Pose.Bones.Num(), EstuaryMHR::kNumBones, *Pose.MessageId, Pose.FrameIndex);
+                TEXT("[BodyAnimReceiver] Dropping bot_pose frame with unexpected joint count: "
+                     "got=%d expected=%d (%s; msg=%s seq=%d). 0 = unparseable or retired "
+                     "`bones` shape. Server rig and client are out of sync — check "
+                     "session_info animation_capabilities.body.rig."),
+                Pose.Quats.Num(), EstuaryMHR::kNumBones, EstuaryMHR::kRigId,
+                *Pose.MessageId, Pose.FrameIndex);
         }
         return;
     }
@@ -854,15 +987,20 @@ void UEstuaryBodyAnimationReceiver::HandleBotPoseEvent(const FEstuaryBotPose& Po
         CurrentMessageId   = Pose.MessageId;
         MessageAudioOffset = NowAudio - FirstFrameLatencyCompSec;
         // Worker emits a continuous silence-fill "idle" utterance between real bot
-        // utterances so GestureSync always streams listening motion. Its message_id is the
-        // sentinel "__sarah_idle__" (the backend idle-frame message id; some
-        // builds also used an "idle:N" prefix). The bot-audio clock freezes between
-        // speech (GetPlaybackTimeSeconds plateaus once the TTS queue drains), so idle
-        // frames are driven off the wall clock; real (TTS) utterances keep audio-clock
-        // anchoring for A/V sync.
+        // utterances so GestureSync always streams listening motion. Idle ids carry
+        // the reserved PREFIX "__gesturesync_idle__" with a per-resume unique suffix
+        // ("__gesturesync_idle__#7") so this message-id-change reset fires on every
+        // idle resume — equality matching would silently fall back to the frozen
+        // bot-audio clock. Pre-rebrand workers emit the legacy "__sarah_idle__"
+        // prefix and some older builds "idle:N"; all three are accepted so a mixed
+        // client/server deploy never pins the idle stream to the frozen audio
+        // clock. The bot-audio clock freezes between speech (GetPlaybackTimeSeconds
+        // plateaus once the TTS queue drains), so idle frames are driven off the
+        // wall clock; real (TTS) utterances keep audio-clock anchoring for A/V sync.
         bUseWallClockForCurrentMessage =
             Pose.MessageId.StartsWith(TEXT("idle:")) ||
-            Pose.MessageId == TEXT("__sarah_idle__");
+            Pose.MessageId.StartsWith(TEXT("__gesturesync_idle__")) ||
+            Pose.MessageId.StartsWith(TEXT("__sarah_idle__"));  // legacy pre-rebrand worker
         MessageWallClockOffset = FApp::GetCurrentTime()
                                  - static_cast<double>(FirstFrameLatencyCompSec);
         // Force the publisher to re-EnsureSubject on this utterance's first tick so

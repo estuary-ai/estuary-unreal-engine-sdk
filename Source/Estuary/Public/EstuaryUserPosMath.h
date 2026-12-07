@@ -5,7 +5,7 @@
 // constexpr constants + namespaced inline helpers, no UObject deps — so the logic
 // is unit-testable without a World/Actor (EstuaryUserPosMathTests.cpp).
 //
-// SDK_CONTRACT §user_pos (REQUIRED-FOR-BODY): the GestureSync paper p_y is the user's
+// SDK_CONTRACT §user_pos (REQUIRED-FOR-BODY): the SARAH paper p_y is the user's
 // floor-projected head position in METERS, expressed in the agent's reference frame,
 // with:
 //     wire x = the agent's LEFT  (SMPL-X +x; the web demo passes three.js x through raw)
@@ -24,7 +24,7 @@
 
 namespace EstuaryUserPosMath
 {
-    /** UE centimeters → GestureSync paper meters. Single source of truth for the scale. */
+    /** UE centimeters → SARAH paper meters. Single source of truth for the scale. */
     constexpr float kUEToMeters = 0.01f;
 
     /**

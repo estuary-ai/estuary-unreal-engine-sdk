@@ -2,11 +2,11 @@
 //
 // Mirror of FEstuaryLiveLinkPublisher (face) with role swap:
 //   - Static data: FLiveLinkSkeletonStaticData with FULL BoneNames + BoneParents
-//     (52 each), pushed via ULiveLinkAnimationRole::StaticClass(). Body has NO curves
+//     (one per wire joint — 126 on mhr126), pushed via ULiveLinkAnimationRole::StaticClass(). Body has NO curves
 //     (PropertyNames left empty). This is the OPPOSITE of face's empty-bones hack —
 //     body is the actual intended use of ULiveLinkAnimationRole (Pitfall 4 mitigation:
 //     "ULiveLinkAnimationRole (transforms), not ULiveLinkBasicRole (curves)").
-//   - Frame data: FLiveLinkAnimationFrameData with Transforms (52 entries; index 0 =
+//   - Frame data: FLiveLinkAnimationFrameData with Transforms (one per joint; index 0 =
 //     hips with translation, rest pure rotation). PropertyValues left empty.
 //
 // The receiver is responsible for:
@@ -82,8 +82,8 @@ void FEstuaryBodyLiveLinkPublisher::PushStaticDataForSubject(
     if (!SkelData) { return; }
 
     // FULL skeleton (vs. face's empty-bones hack — Pitfall 4 mitigation).
-    SkelData->BoneNames   = State.BoneNames;     // 52 FNames in MetaHuman skeleton order (post-remap)
-    SkelData->BoneParents = State.BoneParents;   // 52 int32 parents (rebased to MetaHuman skeleton order)
+    SkelData->BoneNames   = State.BoneNames;     // one FName per wire joint (126 on mhr126)
+    SkelData->BoneParents = State.BoneParents;   // effective parent per joint (receiver-computed)
     SkelData->PropertyNames.Reset();             // body has no curves
 
     // ULiveLinkAnimationRole (transforms), NOT ULiveLinkBasicRole (curves) —
@@ -149,7 +149,7 @@ void FEstuaryBodyLiveLinkPublisher::EnsureSubject(
 // ============================================================================
 // IEstuaryBodyLiveLinkPublisher::PublishFrame
 //
-// Pushes one frame's 52 transforms (index 0 = hips with translation; rest pure
+// Pushes one frame's transforms, one per joint (index 0 = root with translation; rest pure
 // rotation). Mirrors face's PublishFrame structure verbatim except for the data
 // shape (Transforms vs. PropertyValues). Includes the same monotonic WorldTime
 // guard (face lines 252-265) — Live Link rejects duplicate-time frames with
@@ -191,7 +191,7 @@ void FEstuaryBodyLiveLinkPublisher::PublishFrame(
         FrameDataStruct.Cast<FLiveLinkAnimationFrameData>();
     if (!FrameData) { return; }
 
-    // Body publishes 52 transforms — index 0 = hips with translation, rest pure rotation.
+    // Body publishes one transform per joint (126 on mhr126) — index 0 = root with translation.
     // Caller (receiver) is responsible for pre-allocating + pre-converting (UE-05).
     // Use Reset+Append to avoid an extra copy vs. operator=.
     FrameData->Transforms.Reset(Transforms.Num());

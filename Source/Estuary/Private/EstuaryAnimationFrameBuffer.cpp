@@ -10,7 +10,7 @@
 //     explicit instantiations at the bottom of this file).
 //   - GetInterpolatedFrame is specialized per FrameT:
 //       * FEstuaryBotAnimation: per-key FMath::Lerp on Weights map (face).
-//       * FEstuaryBotPose:      per-bone FQuat::Slerp + FVector::Lerp on hips (body).
+//       * FEstuaryBotPose:      per-joint FQuat::Slerp on Quats + FVector::Lerp on hips (body).
 //   - Explicit template instantiations at file end ensure ABI symbols are
 //     exported under the ESTUARY_API decl.
 
@@ -195,9 +195,9 @@ TEstuaryAnimationFrameBuffer<FEstuaryBotAnimation>::GetInterpolatedFrame(float A
 
 // ---------------------------------------------------------------------------
 // BODY specialization: GetInterpolatedFrame for FEstuaryBotPose.
-// Per-bone FQuat::Slerp on rotations + per-axis FVector::Lerp on the root
-// translation (HipsWorld). Iterates the smaller of Prev/Next.Bones.Num()
-// defensively (J=63 enforced at the receiver's ingest gate; the buffer
+// Per-joint FQuat::Slerp on rotations + per-axis FVector::Lerp on the root
+// translation (HipsWorld). Iterates the smaller of Prev/Next.Quats.Num()
+// defensively (J=126 enforced at the receiver's ingest gate; the buffer
 // stays length-flex).
 // ---------------------------------------------------------------------------
 
@@ -230,21 +230,18 @@ TEstuaryAnimationFrameBuffer<FEstuaryBotPose>::GetInterpolatedFrame(float AudioT
 
     FEstuaryBotPose Result = Prev;  // copies MessageId, FrameIndex, Fps, EmitEpochMs, bIsFinal.
     Result.TimeCodeSec = AudioTimeSec;
-    Result.Bones.Reset(Prev.Bones.Num());
+    Result.Quats.Reset(Prev.Quats.Num());
 
-    // GestureSync wire is stable per FrameIndex — index i maps 1:1 between Prev and Next.
-    // J=63 enforced at the receiver's ingest gate; buffer iterates min length defensively.
-    const int32 N = FMath::Min(Prev.Bones.Num(), Next.Bones.Num());
+    // GestureSync wire order is fixed — joint i maps 1:1 between Prev and Next.
+    // J=126 enforced at the receiver's ingest gate; buffer iterates min length defensively.
+    const int32 N = FMath::Min(Prev.Quats.Num(), Next.Quats.Num());
     for (int32 i = 0; i < N; ++i)
     {
-        FEstuaryBotPoseBone B = Prev.Bones[i];
-        const FQuat PrevQ(Prev.Bones[i].Quat.X, Prev.Bones[i].Quat.Y,
-                          Prev.Bones[i].Quat.Z, Prev.Bones[i].Quat.W);
-        const FQuat NextQ(Next.Bones[i].Quat.X, Next.Bones[i].Quat.Y,
-                          Next.Bones[i].Quat.Z, Next.Bones[i].Quat.W);
-        const FQuat Slerped = FQuat::Slerp(PrevQ, NextQ, Alpha);
-        B.Quat = FVector4(Slerped.X, Slerped.Y, Slerped.Z, Slerped.W);
-        Result.Bones.Add(B);
+        const FVector4& P = Prev.Quats[i];
+        const FVector4& Q = Next.Quats[i];
+        const FQuat Slerped = FQuat::Slerp(FQuat(P.X, P.Y, P.Z, P.W),
+                                           FQuat(Q.X, Q.Y, Q.Z, Q.W), Alpha);
+        Result.Quats.Add(FVector4(Slerped.X, Slerped.Y, Slerped.Z, Slerped.W));
     }
     Result.HipsWorld = FMath::Lerp(Prev.HipsWorld, Next.HipsWorld, Alpha);
     return Result;

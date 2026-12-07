@@ -56,7 +56,7 @@ DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FOnEstuaryBotAnimation,
     const FEstuaryBotAnimation&, Animation);
 
 /** Fires for each renderable bot_pose body-animation frame for this character (FrameIndex >= 0).
- *  The terminator frame (bIsFinal=true, Bones empty) is filtered out by UEstuarySubsystem
+ *  The terminator frame (bIsFinal=true, Quats empty) is filtered out by UEstuarySubsystem
  *  before dispatch — callers never see it here. UEstuaryBodyAnimationReceiver binds this
  *  automatically in BeginPlay. (Phase 4 — GestureSync body animation.) */
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FOnEstuaryBotPose,

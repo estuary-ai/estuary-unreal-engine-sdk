@@ -27,7 +27,9 @@
 
 #include "CoreMinimal.h"
 #include "Misc/AutomationTest.h"
+#include "Math/RandomStream.h"
 #include "EstuaryBodyFrameTransform.h"
+#include "EstuaryMHRRig.h"
 
 // ---------------------------------------------------------------------------
 // Test 1: identity quat in → identity quat out (the (0,0,0,1) invariant).
@@ -187,6 +189,119 @@ bool FEstuaryBodyFrameTransformDiagnoseHandedness::RunTest(const FString& /*Para
     TestEqual(TEXT("Handedness variant residual is diagnosed as Handedness"),
               static_cast<int32>(Mode),
               static_cast<int32>(EstuaryBodyFrameTransform::EConversionFailureMode::Handedness));
+    return !HasAnyErrors();
+}
+
+// ---------------------------------------------------------------------------
+// Test 8: ComposeLocalToAncestor — mhr126 source-skeleton fold (2026-12).
+// On the mhr126 wire *_wrist is LOCAL to *_wrist_twist (itself a child of
+// *_lowarm). A source skeleton without *_wrist_twist (the 63-bone
+// SK_GestureSyncSource) must publish L[wrist_twist] * L[wrist] under
+// *_lowarm. Seeded random unit locals for all 126 wire joints; checks:
+//   a) the generated header still has the lowarm -> wrist_twist -> wrist chain;
+//   b) folding to the wire parent is a no-op;
+//   c) wrist folded to lowarm == L[twist] * L[wrist], and the 63-bone FK
+//      (G[lowarm] * folded) equals the full 126-joint FK wrist global;
+//   d) folding to -1 equals the full-FK model-space global for EVERY joint;
+//   e) the MHR->UE conversion commutes with the fold (homomorphism), so the
+//      receiver may fold in the MHR frame before converting.
+// ---------------------------------------------------------------------------
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+    FEstuaryBodyFrameTransformComposeLocalToAncestor,
+    "Estuary.Body.FrameTransform.ComposeLocalToAncestor",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FEstuaryBodyFrameTransformComposeLocalToAncestor::RunTest(const FString& /*Params*/)
+{
+    using namespace EstuaryBodyFrameTransform;
+    constexpr int32 N = EstuaryMHR::kNumBones;
+    constexpr float kEps = 1e-4f;
+    const int32* Parents = EstuaryMHR::kBoneParents;
+
+    // a) Topology pin (generated header): 39 r_lowarm -> 40 r_wrist_twist -> 41 r_wrist,
+    //    75 l_lowarm -> 76 l_wrist_twist -> 77 l_wrist.
+    struct FChain { int32 LowArm, Twist, Wrist; };
+    const FChain Chains[] = { { 39, 40, 41 }, { 75, 76, 77 } };
+    for (const FChain& C : Chains)
+    {
+        TestTrue(FString::Printf(TEXT("kBoneNames[%d] is a *_wrist_twist"), C.Twist),
+                 FString(EstuaryMHR::kBoneNames[C.Twist]).EndsWith(TEXT("_wrist_twist")));
+        TestTrue(FString::Printf(TEXT("kBoneNames[%d] is a *_wrist"), C.Wrist),
+                 FString(EstuaryMHR::kBoneNames[C.Wrist]).EndsWith(TEXT("_wrist")));
+        TestTrue(FString::Printf(TEXT("kBoneNames[%d] is a *_lowarm"), C.LowArm),
+                 FString(EstuaryMHR::kBoneNames[C.LowArm]).EndsWith(TEXT("_lowarm")));
+        TestEqual(TEXT("wrist parent is wrist_twist"), Parents[C.Wrist], C.Twist);
+        TestEqual(TEXT("wrist_twist parent is lowarm"), Parents[C.Twist], C.LowArm);
+    }
+
+    // Seeded unit locals + full 126-joint FK globals (Parents[j] < j).
+    FRandomStream Stream(20261207);
+    TArray<FQuat> Locals;
+    TArray<FQuat> Globals;
+    Locals.Reserve(N);
+    Globals.Reserve(N);
+    for (int32 j = 0; j < N; ++j)
+    {
+        Locals.Add(FQuat(Stream.GetUnitVector(), Stream.FRandRange(-PI, PI)));
+        TestTrue(FString::Printf(TEXT("parent < child at %d"), j), Parents[j] < j);
+        Globals.Add(Parents[j] < 0 ? Locals[j] : Globals[Parents[j]] * Locals[j]);
+    }
+
+    // b) No-op fold.
+    for (int32 j = 0; j < N; ++j)
+    {
+        const FQuat Same = ComposeLocalToAncestor(Locals.GetData(), Parents, j, Parents[j]);
+        if (FQuat::ErrorAutoNormalize(Same, Locals[j]) > kEps)
+        {
+            AddError(FString::Printf(TEXT("fold to wire parent changed joint %d (%s)"),
+                j, EstuaryMHR::kBoneNames[j]));
+        }
+    }
+
+    // c) Wrist fold == twist * wrist; 63-bone FK reproduces the full-FK wrist global.
+    for (const FChain& C : Chains)
+    {
+        const FQuat Folded = ComposeLocalToAncestor(Locals.GetData(), Parents, C.Wrist, C.LowArm);
+        TestTrue(FString::Printf(TEXT("%s folded == L[twist] * L[wrist]"), EstuaryMHR::kBoneNames[C.Wrist]),
+                 FQuat::ErrorAutoNormalize(Folded, Locals[C.Twist] * Locals[C.Wrist]) < kEps);
+        TestTrue(FString::Printf(TEXT("%s: G[lowarm] * folded == full-FK global"), EstuaryMHR::kBoneNames[C.Wrist]),
+                 FQuat::ErrorAutoNormalize(Globals[C.LowArm] * Folded, Globals[C.Wrist]) < kEps);
+        // Without the fold the 63-bone FK is wrong by L[twist] (guards the test's power).
+        TestTrue(FString::Printf(TEXT("%s: unfolded local differs from full-FK global"), EstuaryMHR::kBoneNames[C.Wrist]),
+                 FQuat::ErrorAutoNormalize(Globals[C.LowArm] * Locals[C.Wrist], Globals[C.Wrist]) > kEps);
+    }
+
+    // d) Fold to model space == FK global, every joint.
+    for (int32 j = 0; j < N; ++j)
+    {
+        const FQuat Model = ComposeLocalToAncestor(Locals.GetData(), Parents, j, -1);
+        if (FQuat::ErrorAutoNormalize(Model, Globals[j]) > kEps)
+        {
+            AddError(FString::Printf(TEXT("fold to model space != FK global at joint %d (%s)"),
+                j, EstuaryMHR::kBoneNames[j]));
+        }
+    }
+
+    // e) ToUEQuatFromMHR commutes with the fold (proper-rotation conjugation).
+    TArray<FQuat> UELocals;
+    UELocals.Reserve(N);
+    for (const FQuat& L : Locals) { UELocals.Add(ToUEQuatFromMHR(L)); }
+    for (const FChain& C : Chains)
+    {
+        const FQuat FoldThenConvert = ToUEQuatFromMHR(
+            ComposeLocalToAncestor(Locals.GetData(), Parents, C.Wrist, C.LowArm));
+        const FQuat ConvertThenFold =
+            ComposeLocalToAncestor(UELocals.GetData(), Parents, C.Wrist, C.LowArm);
+        TestTrue(TEXT("fold commutes with ToUEQuatFromMHR (wrist)"),
+                 FQuat::ErrorAutoNormalize(FoldThenConvert, ConvertThenFold) < kEps);
+    }
+    const int32 Deep = N - 1;  // c_head_null: a long chain through spine/neck/head
+    TestTrue(TEXT("fold commutes with ToUEQuatFromMHR (model-space, deepest joint)"),
+             FQuat::ErrorAutoNormalize(
+                 ToUEQuatFromMHR(ComposeLocalToAncestor(Locals.GetData(), Parents, Deep, -1)),
+                 ComposeLocalToAncestor(UELocals.GetData(), Parents, Deep, -1)) < kEps);
+
     return !HasAnyErrors();
 }
 
